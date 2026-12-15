@@ -6,3 +6,9 @@ ukb_sim.log
 .ipynb_checkpoints
 /res*.csv
 .Rproj.user
+materials
+__pycache__/
+.pytest_cache/
+build/
+dist/
+*.egg-info/

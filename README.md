@@ -6,6 +6,45 @@ This is the working directory for our [JMLR 2023](https://jmlr.org/papers/v24/22
 
 For full implementation details see the papers and supplemental material.
 
+## Installation
+
+```
+pip install git+https://github.com/muschellij2/lmmnn
+# extras: [baselines] (torch, gpytorch, lifelines) for the competitor methods, [sim] for simulate.py, [test]
+```
+
+Requires TensorFlow >= 2.16 (Keras 3).
+
+## Usage
+
+```python
+from lmmnn import LMMNN
+
+# random intercepts (one or more crossed grouping variables)
+m = LMMNN(mode="intercepts", hidden_units=(100, 50, 25, 12), dropout=0.25, epochs=100)
+m.fit(X_train, y_train, groups=df_train[["school", "teacher"]])
+m.variance_components_          # {'residual': ..., 'school': ..., 'teacher': ...}
+m.random_effects_               # BLUPs, one pandas Series per grouping variable
+y_hat = m.predict(X_test, groups=df_test[["school", "teacher"]])   # unseen levels get b = 0
+
+# longitudinal: random intercept + random slope on time, with their correlation
+LMMNN(mode="slopes", slope_degree=1, estimate_cors=["01"]).fit(X, y, groups=subject, time=t)
+
+# spatial Gaussian-process random effect; predict() kriges to new coordinates
+LMMNN(mode="spatial").fit(X, y, coords=lonlat)
+
+# binary outcome, logistic random intercept; predict() returns P(y = 1)
+LMMNN(mode="glmm").fit(X, y01, groups=cluster)
+```
+
+The `NLL` Keras layer (`from lmmnn import NLL`) is also exported for building custom architectures,
+and the research code below (`reg_nn_lmm`, other modes such as `survival` and `spatial_embedded`,
+and the competitor methods) is still available in `lmmnn.nn`.
+
+Run the tests with `pytest`.
+
+## Reproducing the papers
+
 For running the simulations use the `simulate.py` file, like so:
 
 ```
