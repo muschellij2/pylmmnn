@@ -140,9 +140,17 @@ def test_estimator_glmm_crossed_recovers_and_helps():
     m = LMMNN('glmm', **kw).fit(X[tr], y[tr], groups=groups[tr])
     assert set(m.random_effects_) == {'a', 'b'}
     # sample variances of the true effects: 0.76 and 2.15; glmer with the true f as
-    # offset gives 0.83 and 2.09; the minibatch estimates alone are biased low
+    # offset gives 0.83 and 2.09. The SGD estimates are biased low once converged,
+    # but at the restored best epoch they may not have finished falling from 1, so
+    # check only that the reported values are the full-data refit given f
     assert 0.6 < m.sigma2_b_['a'] < 1.1 and 1.6 < m.sigma2_b_['b'] < 2.7
-    assert m.sigma2_b_['a'] > m.sigma2_b_minibatch_['a'] and m.sigma2_b_['b'] > m.sigma2_b_minibatch_['b']
+    from lmmnn.calc_b_hat import glmm_refit_variances
+    f_tr = m.predict(X[tr], include_random_effects=False)
+    f_tr = np.log(f_tr / (1 - f_tr))
+    s2, _ = glmm_refit_variances([g[tr, 0], g[tr, 1]], [q1, q2], y[tr], f_tr,
+                                 [m.sigma2_b_minibatch_['a'], m.sigma2_b_minibatch_['b']])
+    np.testing.assert_allclose([m.sigma2_b_['a'], m.sigma2_b_['b']], s2, rtol=2e-3)
+    assert set(m.variance_gap_) == {'a', 'b'}
     assert np.corrcoef(m.random_effects_['a'].to_numpy(), b1)[0, 1] > 0.8
     assert np.corrcoef(m.random_effects_['b'].to_numpy(), b2)[0, 1] > 0.8
     auc_both = roc_auc_score(y[~tr], m.predict(X[~tr], groups=groups[~tr]))

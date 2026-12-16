@@ -102,6 +102,57 @@ def glmm_refit_variances(Z_idxs, qs, y, f, sig2bs_init, min_sig2=1e-6, max_sig2=
     return np.exp(res.x), float(res.fun)
 
 
+def _lmm_nll_full(Z, ZtZ, r, rtr, qs, log_s2):
+    """Exact Gaussian NLL of r ~ N(0, s2e I + Z D Z') for random intercepts,
+    via Woodbury with M = Z'Z / s2e + D^-1 (q x q, sparse)."""
+    s2e = np.exp(log_s2[0])
+    d = np.repeat(np.exp(log_s2[1:]), qs)
+    M = (ZtZ / s2e + sparse.diags(1.0 / d)).tocsc()
+    u = Z.T @ r / s2e
+    if M.nnz == M.shape[0]:  # one grouping factor: M is diagonal
+        m = M.diagonal()
+        logdet_M, quad = np.sum(np.log(m)), u @ (u / m)
+    else:
+        lu = sparse.linalg.splu(M)
+        logdet_M = np.sum(np.log(np.abs(lu.U.diagonal())))
+        quad = u @ lu.solve(u)
+    n = r.shape[0]
+    return 0.5 * (n * np.log(2 * np.pi) + n * np.log(s2e) + np.sum(np.log(d)) + logdet_M
+                  + rtr / s2e - quad)
+
+
+def lmm_nll_full(Z_idxs, qs, r, sig2e, sig2bs):
+    """Full-data Gaussian NLL of the residuals r = y - f(X) under crossed random
+    intercepts with variances sig2bs and residual variance sig2e."""
+    Z = _crossed_design(Z_idxs, qs)
+    r = np.asarray(r, dtype=np.float64)
+    log_s2 = np.log(np.r_[sig2e, np.atleast_1d(sig2bs)].astype(np.float64))
+    return float(_lmm_nll_full(Z, (Z.T @ Z).tocsr(), r, r @ r, np.asarray(qs), log_s2))
+
+
+def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6, max_sig2=1e4):
+    """Re-estimate the residual and (crossed) random-intercept variances after
+    training: holding the network output f fixed as an offset, maximise the exact
+    full-data Gaussian likelihood (what lme4::lmer(REML = FALSE) does with f as an
+    offset). Returns (sig2e, sig2bs, nll)."""
+    from scipy.optimize import minimize
+    r = np.asarray(y, dtype=np.float64) - np.asarray(f, dtype=np.float64)
+    Z = _crossed_design(Z_idxs, qs)
+    ZtZ, rtr, qs = (Z.T @ Z).tocsr(), r @ r, np.asarray(qs)
+
+    def nll(log_s2):
+        return _lmm_nll_full(Z, ZtZ, r, rtr, qs, log_s2)
+
+    x0 = np.log(np.clip(np.r_[sig2e_init, np.atleast_1d(sig2bs_init)].astype(np.float64),
+                        min_sig2 * 10, max_sig2 / 10))
+    bounds = [(np.log(min_sig2), np.log(max_sig2))] * len(x0)
+    res = minimize(nll, x0, method='L-BFGS-B', bounds=bounds, options={'ftol': 1e-14, 'gtol': 1e-9})
+    # a variance on its lower bound is an estimate of 0
+    s2 = np.exp(res.x)
+    s2[1:][res.x[1:] <= np.log(min_sig2) + 1e-6] = 0.0
+    return float(s2[0]), s2[1:], float(res.fun)
+
+
 def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs_spatial,
     Z_non_linear, model, ls, mode, rhos, est_cors, dist_matrix, weibull_ests, sample_n_train=10000):
     experimental = False

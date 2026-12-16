@@ -9,7 +9,9 @@ from tensorflow.keras import Model
 from tensorflow.keras.callbacks import EarlyStopping
 from tensorflow.keras.layers import Dense, Input
 
-from lmmnn.calc_b_hat import calc_b_hat, glmm_conditional_modes, glmm_refit_variances
+import warnings
+
+from lmmnn.calc_b_hat import calc_b_hat, glmm_conditional_modes, glmm_refit_variances, lmm_refit_variances
 from lmmnn.layers import NLL
 from lmmnn.nn import _as_input, add_layers_functional
 from lmmnn.utils import get_dummies
@@ -26,6 +28,27 @@ def _as_2d_frame(a, prefix):
     if a.ndim == 1:
         a = a.reshape(-1, 1)
     return pd.DataFrame(a, columns=[prefix + str(k) for k in range(a.shape[1])])
+
+
+class _VarianceHistory(keras.callbacks.Callback):
+    """Record the NLL layer's variance components at the end of every epoch."""
+
+    def on_train_begin(self, logs=None):
+        self.rows = []
+
+    def on_epoch_end(self, epoch, logs=None):
+        sig2e, sig2bs, rhos, _ = self.model.get_layer('nll').get_vars()
+        row = {'epoch': epoch + 1}
+        if sig2e is not None:
+            row['sigma2_e'] = float(sig2e)
+        for k, v in enumerate(np.atleast_1d(np.asarray(sig2bs, dtype=np.float64))):
+            row['sigma2_b%d' % k] = float(v)
+        for k, v in enumerate(np.atleast_1d(np.asarray(rhos, dtype=np.float64)) if rhos is not None else []):
+            row['rho%d' % k] = float(v)
+        self.rows.append(row)
+
+    def frame(self):
+        return pd.DataFrame(self.rows).set_index('epoch') if self.rows else pd.DataFrame()
 
 
 class LMMNN(BaseEstimator):
@@ -67,17 +90,30 @@ class LMMNN(BaseEstimator):
         Training settings. Training data are sorted by group so each minibatch
         holds whole clusters (as in the paper), so the validation split is the
         last groups in that order. ``patience=None`` disables early stopping.
+    restore_best_weights : bool
+        With early stopping, return the weights (network and variance
+        components) from the epoch with the best monitored loss rather than
+        from the last epoch, which is ``patience`` epochs past it. Without this
+        the network has overfit for ``patience`` more epochs, which pulls the
+        in-sample residual variance down.
     max_n_blup : int
         In ``'spatial'`` mode, the BLUP uses a random subsample of at most this
         many training rows (it needs a dense n x n solve).
     refit_variances : bool
-        ``'glmm'`` mode only: after training,
-        re-estimate the variance components on the full training data with
-        ``f(X)`` held fixed, by maximising the Laplace likelihood (as
-        ``lme4::glmer`` does with ``f(X)`` as an offset), then predict the random
-        effects with them. The variances learnt from the minibatch loss are
-        noisy, and can be biased downward when a level has few rows in any one
-        minibatch. The minibatch estimates are kept in ``sigma2_b_minibatch_``.
+        ``'intercepts'`` and ``'glmm'`` modes: after training, re-estimate the
+        variance components on the full training data with ``f(X)`` held fixed,
+        then predict the random effects with them. In ``'intercepts'`` mode this
+        maximises the exact Gaussian likelihood (``lme4::lmer(REML = FALSE)``
+        with ``f(X)`` as an offset); in ``'glmm'`` mode the Laplace likelihood
+        (``lme4::glmer``). The variances learnt by SGD lag the network: when
+        early stopping ends training they have usually not converged. In
+        ``'glmm'`` mode they are also noisy, and can be biased downward when a
+        level has few rows in any one minibatch. The SGD estimates are kept in
+        ``sigma2_e_minibatch_`` / ``sigma2_b_minibatch_`` and their relative
+        distance from the refit in ``variance_gap_``.
+    variance_tol : float
+        With ``refit_variances=False``, warn when a variance learnt by SGD differs
+        from the full-data estimate by more than this relative amount.
     random_state : int or None
         Seed for Keras / NumPy / TensorFlow.
     verbose : int
@@ -87,8 +123,15 @@ class LMMNN(BaseEstimator):
     ----------
     sigma2_e_ : float or None (None for 'glmm')
     sigma2_b_ : dict mapping a random-effect name to its variance
-    sigma2_b_minibatch_ : the variances as estimated by the minibatch loss
-        (equal to ``sigma2_b_`` unless ``refit_variances`` applied)
+    sigma2_e_minibatch_, sigma2_b_minibatch_ : the variances as learnt by SGD
+        (equal to ``sigma2_e_`` / ``sigma2_b_`` unless ``refit_variances`` applied)
+    variance_gap_ : dict, relative difference ``|SGD - refit| / refit`` per
+        variance component (modes with a refit; empty otherwise)
+    variance_history_ : DataFrame of the SGD variance components at the end of
+        each epoch (to see whether they had levelled off)
+    best_epoch_ : epoch whose weights were kept (``n_epochs_`` if not restored)
+    validation_index_ : row indices (into the ``X`` passed to ``fit``) of the
+        validation rows; empty when ``validation_split`` is 0
     rho_ : dict of estimated correlations ('slopes' mode)
     spatial_params_ : dict with 'sigma2' and 'lengthscale2' ('spatial' mode)
     random_effects_ : predicted random effects (Series / DataFrame per mode)
@@ -100,7 +143,8 @@ class LMMNN(BaseEstimator):
     def __init__(self, mode='intercepts', hidden_units=(100, 50, 25, 12), dropout=None,
                  activation='relu', slope_degree=1, estimate_cors=(), batch_size=100,
                  epochs=100, patience=10, learning_rate=0.001, validation_split=0.1,
-                 max_n_blup=10000, refit_variances=True, random_state=None, verbose=0):
+                 restore_best_weights=True, max_n_blup=10000, refit_variances=True,
+                 variance_tol=0.2, random_state=None, verbose=0):
         self.mode = mode
         self.hidden_units = hidden_units
         self.dropout = dropout
@@ -112,8 +156,10 @@ class LMMNN(BaseEstimator):
         self.patience = patience
         self.learning_rate = learning_rate
         self.validation_split = validation_split
+        self.restore_best_weights = restore_best_weights
         self.max_n_blup = max_n_blup
         self.refit_variances = refit_variances
+        self.variance_tol = variance_tol
         self.random_state = random_state
         self.verbose = verbose
 
@@ -227,15 +273,30 @@ class LMMNN(BaseEstimator):
         inputs = [_as_input(X), _as_input(y, np.float32)] + [_as_input(codes[:, k], np.int64) for k in range(codes.shape[1])]
         if t is not None:
             inputs.append(_as_input(t, np.float32))
-        callbacks = []
+        tracker = _VarianceHistory()
+        callbacks = [tracker]
+        stopper = None
         if self.patience is not None:
             monitor = 'val_loss' if self.validation_split else 'loss'
-            callbacks.append(EarlyStopping(monitor=monitor, patience=self.patience))
+            stopper = EarlyStopping(monitor=monitor, patience=self.patience,
+                                    restore_best_weights=self.restore_best_weights)
+            callbacks.append(stopper)
         self.history_ = model.fit(inputs, None, batch_size=self.batch_size, epochs=self.epochs,
                                   validation_split=self.validation_split, callbacks=callbacks,
                                   shuffle=False, verbose=self.verbose)
         self.model_ = model
         self.n_epochs_ = len(self.history_.history['loss'])
+        self.variance_history_ = tracker.frame()
+        self.best_epoch_ = self.n_epochs_
+        if stopper is not None and self.restore_best_weights:
+            key = 'val_loss' if self.validation_split else 'loss'
+            self.best_epoch_ = int(np.nanargmin(self.history_.history[key])) + 1
+            if self.best_epoch_ < self.n_epochs_:
+                # Keras restores only when it stopped early; do it ourselves otherwise
+                if getattr(stopper, 'best_weights', None) is not None and stopper.stopped_epoch == 0:
+                    model.set_weights(stopper.best_weights)
+        n_val = n - int(np.floor(n * (1.0 - self.validation_split))) if self.validation_split else 0
+        self.validation_index_ = np.sort(order[n - n_val:]) if n_val else np.array([], dtype=int)
 
         # variance components
         sig2e, sig2bs, rhos, _ = model.get_layer('nll').get_vars()
@@ -253,12 +314,41 @@ class LMMNN(BaseEstimator):
         else:
             self.sigma2_b_ = dict(zip(self.group_names_, sig2bs.tolist()))
 
-        # BLUP of the random effects
+        # full-data variance refit with f fixed, then the BLUP of the random effects
         f_tr = self._f(X)
+        self.sigma2_e_minibatch_ = self.sigma2_e_
         self.sigma2_b_minibatch_ = dict(self.sigma2_b_)
-        if self.mode == 'glmm' and self.refit_variances:
-            sig2bs, _ = glmm_refit_variances([codes[:, k] for k in range(codes.shape[1])], qs, y, f_tr, sig2bs)
-            self.sigma2_b_ = dict(zip(self.group_names_, sig2bs.tolist()))
+        self.variance_gap_ = {}
+        z_list = [codes[:, k] for k in range(codes.shape[1])]
+        refit = None
+        if self.mode == 'intercepts':
+            s2e_r, s2b_r, _ = lmm_refit_variances(z_list, qs, y, f_tr, sig2e, sig2bs)
+            refit = dict(residual=s2e_r, **dict(zip(self.group_names_, s2b_r.tolist())))
+            if self.refit_variances:
+                sig2e, sig2bs = s2e_r, s2b_r
+                self.sigma2_e_ = float(s2e_r)
+        elif self.mode == 'glmm':
+            s2b_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs)
+            refit = dict(zip(self.group_names_, s2b_r.tolist()))
+            if self.refit_variances:
+                sig2bs = s2b_r
+        if refit is not None:
+            sgd = dict(self.sigma2_b_minibatch_)
+            if self.sigma2_e_minibatch_ is not None:
+                sgd['residual'] = self.sigma2_e_minibatch_
+            self.variance_gap_ = {k: abs(sgd[k] - v) / max(v, 1e-8) for k, v in refit.items()}
+            if self.refit_variances:
+                self.sigma2_b_ = dict(zip(self.group_names_, np.asarray(sig2bs, dtype=np.float64).tolist()))
+            else:
+                worst = max(self.variance_gap_, key=self.variance_gap_.get)
+                if self.variance_gap_[worst] > self.variance_tol:
+                    warnings.warn(
+                        "The variance components learnt by SGD had not converged when training "
+                        "stopped: %r is %.3g, the full-data estimate with f(X) fixed is %.3g "
+                        "(relative gap %.0f%%). Use refit_variances=True, or train longer with a "
+                        "larger learning rate." % (worst, sgd[worst], refit[worst],
+                                                    100 * self.variance_gap_[worst]),
+                        RuntimeWarning, stacklevel=2)
         if self.mode == 'spatial':
             self._fit_spatial_blup(codes[:, 0], y - f_tr, dist_matrix, sig2bs)
         elif self.mode == 'glmm':
