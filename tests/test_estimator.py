@@ -100,6 +100,38 @@ def test_slopes_three_coefficients_all_correlations_positive_definite():
     assert np.all(np.isfinite(m.random_effects_.to_numpy()))
 
 
+def test_three_random_coefficients_with_correlated_truth():
+    rng = np.random.default_rng(31)
+    q, m_per_group = 12, 12
+    n = q * m_per_group
+    g = np.repeat(np.arange(q), m_per_group)
+    t = np.tile(np.linspace(-1, 1, m_per_group), q)
+    X = rng.normal(size=(n, 2))
+    true_R = np.array([[1.0, 0.35, -0.2], [0.35, 1.0, 0.25], [-0.2, 0.25, 1.0]])
+    B = rng.multivariate_normal(np.zeros(3), true_R * 0.4, q)
+    y = X[:, 0] + B[g, 0] + B[g, 1] * t + B[g, 2] * t ** 2 + rng.normal(0, 0.3, n)
+    model = LMMNN('slopes', slope_degree=2, estimate_cors=['01', '02', '12'],
+                  hidden_units=(8,), epochs=3, patience=None, validation_split=0,
+                  batch_size=48, random_state=31).fit(X, y, groups=g, time=t)
+    R = np.eye(3)
+    for pair, rho in model.rho_.items():
+        i, j = map(int, pair)
+        R[i, j] = R[j, i] = rho
+    assert np.linalg.eigvalsh(R).min() > 0
+    assert np.isfinite(model.predict(X, groups=g, time=t)).all()
+
+
+def test_slopes_reversed_correlation_pair_rejected():
+    rng = np.random.default_rng(32)
+    g = np.repeat(np.arange(6), 5)
+    t = np.tile(np.linspace(-1, 1, 5), 6)
+    X = rng.normal(size=(30, 2))
+    y = X[:, 0] + rng.normal(size=30)
+    with pytest.raises(ValueError, match='two digits'):
+        LMMNN('slopes', estimate_cors=['10'], hidden_units=(4,), epochs=1,
+              patience=None, validation_split=0).fit(X, y, groups=g, time=t)
+
+
 def test_spatial_kriging_at_new_locations():
     rng = np.random.default_rng(4)
     q = 60

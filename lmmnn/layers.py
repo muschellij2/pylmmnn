@@ -55,6 +55,24 @@ def _raw_to_rhos(raw, pairs, n):
     return np.array(out) if isinstance(raw, np.ndarray) else tf.stack(out)
 
 
+def _parse_cor_pairs(est_cors, rhos, n):
+    """Map est_cors entries such as '01' to ``{(c, r): k}``, checking them."""
+    if len(rhos) != len(est_cors):
+        raise ValueError("rhos and est_cors must have the same length, got %d and %d"
+                         % (len(rhos), len(est_cors)))
+    pairs = {}
+    for k, pair in enumerate(est_cors):
+        pair = str(pair)
+        if len(pair) != 2 or not pair.isdigit() or not 0 <= int(pair[0]) < int(pair[1]) < n:
+            raise ValueError("est_cors entries must be two digits 'cr' with 0 <= c < r < %d "
+                             "(e.g. '01'), got %r" % (n, pair))
+        key = (int(pair[0]), int(pair[1]))
+        if key in pairs:
+            raise ValueError("est_cors entries must be unique, %r is repeated" % pair)
+        pairs[key] = k
+    return pairs
+
+
 def _rhos_to_raw(rhos, pairs, n):
     """Inverse of _raw_to_rhos: raw = L_rc / L_rr from the Cholesky factor of R."""
     rhos = np.asarray(rhos, dtype=np.float64).reshape(-1)
@@ -156,7 +174,7 @@ class NLL(Layer):
             # correlation matrix (see _correlations): always positive definite, with
             # correlations not in est_cors held at exactly 0
             self.n_re = int(np.asarray(sig2bs).size)
-            self._cor_pairs = {(int(c[0]), int(c[1])): k for k, c in enumerate(self.est_cors)}
+            self._cor_pairs = _parse_cor_pairs(self.est_cors, rhos, self.n_re)
             self.rhos_raw = self._weight('rhos_raw', _rhos_to_raw(rhos, self._cor_pairs, self.n_re), None)
         if self.mode == 'glmm':
             # one random intercept: 5-point Gauss-Hermite quadrature (as in the paper);
