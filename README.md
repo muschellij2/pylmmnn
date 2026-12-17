@@ -40,13 +40,16 @@ The GLMM loss is the Laplace approximation (the quantity `lme4::glmer(nAGQ = 1)`
 glmer), with one or several crossed grouping variables, and the random effects are conditional modes (what
 `lme4::ranef` returns). The paper's fixed 5-point Gauss-Hermite rule for one grouping variable, which the
 original `reg_nn_*` functions still use, is not adaptive: once a cluster has more than a few dozen rows the
-posterior of its random effect is narrower than the grid, and the predicted effects snap to grid points. Because the loss is evaluated per minibatch, its
-variance estimates are biased downward when a level has few observations in any one batch, so by default
+posterior of its random effect is narrower than the grid, and the predicted effects snap to grid points.
+
+Because the loss is evaluated per minibatch, the variance estimates learnt during training are noisy, and they
+can be biased downward when a level has few observations in any one batch. So by default
 (`refit_variances=True`) the variances are re-estimated after training on the full training data with f(X) held
 fixed, by maximising the Laplace likelihood (what glmer does with f(X) as an offset), and the random effects are
 then predicted with them. In a simulation with true variances 0.76 and 2.15 (glmer with the true f: 0.83, 2.09),
 the minibatch estimates were 0.64 and 1.22 and the refit gave 0.83 and 2.08; test AUC was 0.82 either way, versus
-0.66 when only one random effect was modelled.
+0.66 when only one random effect was modelled. That is one simulation: in replicated runs elsewhere a downward bias
+was not always detectable, but the minibatch estimates were consistently far noisier than the refit.
 
 `LMMNN` wraps the `NLL` Keras layer (`from lmmnn import NLL`), which can also be used directly in custom
 architectures. The research functions used for the papers (`lmmnn.nn.reg_nn_lmm`, also covering the

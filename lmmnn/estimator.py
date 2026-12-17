@@ -75,8 +75,9 @@ class LMMNN(BaseEstimator):
         re-estimate the variance components on the full training data with
         ``f(X)`` held fixed, by maximising the Laplace likelihood (as
         ``lme4::glmer`` does with ``f(X)`` as an offset), then predict the random
-        effects with them. The minibatch loss alone biases these variances
-        downward. The minibatch estimates are kept in ``sigma2_b_minibatch_``.
+        effects with them. The variances learnt from the minibatch loss are
+        noisy, and can be biased downward when a level has few rows in any one
+        minibatch. The minibatch estimates are kept in ``sigma2_b_minibatch_``.
     random_state : int or None
         Seed for Keras / NumPy / TensorFlow.
     verbose : int

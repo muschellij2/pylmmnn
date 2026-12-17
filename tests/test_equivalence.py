@@ -64,8 +64,24 @@ class _Ref:
 
 
 def _new_vars(layer):
-    names = ['sig2e', 'sig2bs', 'rhos', 'weibull_lambda', 'weibull_nu']
-    return {k: getattr(layer, k) for k in names if hasattr(layer, k)}
+    names = ['sig2e', 'sig2bs', 'weibull_lambda', 'weibull_nu']
+    out = {k: getattr(layer, k) for k in names if hasattr(layer, k)}
+    if hasattr(layer, 'rhos_raw'):   # slope correlations: unconstrained Cholesky parameters
+        out['rhos'] = layer.rhos_raw
+    return out
+
+
+def _rhos_chain_rule(new_layer, g_ref):
+    """The reference layer's gradient w.r.t. the correlations, mapped to the new
+    layer's unconstrained parameters: d loss / d raw = J^T d loss / d rho."""
+    from lmmnn.layers import _raw_to_rhos
+    raw = tf.Variable(new_layer.rhos_raw.numpy())
+    with tf.GradientTape() as tape:
+        rho = _raw_to_rhos(raw, new_layer._cor_pairs, new_layer.n_re)
+    J = tape.jacobian(rho, raw).numpy()
+    out = dict(g_ref)
+    out['rhos'] = J.T @ g_ref['rhos']
+    return out
 
 
 def _cluster_ids(rng, n, layout, q=8):
@@ -149,9 +165,13 @@ def test_slopes(layout, degree, est_cors, seed):
     y, f = _col(rng.normal(size=n)), rng.normal(size=(n, 1)).astype(np.float32)
     Zt = [_col(z, tf.int64), _col(t)]
     new = NLL('slopes', sig2e, sig2bs, rhos=rhos, est_cors=est_cors)
+    if est_cors:  # the correlations the new layer computes from its parameters (float32 round trip)
+        rhos = new.rhos.numpy()
     ref = _Ref('slopes', sig2e, sig2bs, rhos=rhos if est_cors else None, est_cors=est_cors)
-    _assert_same(_loss_and_grads(new.custom_loss_lm, _new_vars(new), y, f, Zt),
-                 _loss_and_grads(ref.custom_loss_lm, ref.variables(), y, f, Zt), rtol=1e-4)
+    l_ref, g_ref = _loss_and_grads(ref.custom_loss_lm, ref.variables(), y, f, Zt)
+    if est_cors:
+        g_ref = _rhos_chain_rule(new, g_ref)
+    _assert_same(_loss_and_grads(new.custom_loss_lm, _new_vars(new), y, f, Zt), (l_ref, g_ref), rtol=1e-4)
 
 
 @pytest.mark.parametrize('layout, seed', itertools.product(LAYOUTS, range(3)))

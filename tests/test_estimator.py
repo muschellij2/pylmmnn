@@ -84,6 +84,22 @@ def test_slopes():
     assert m.predict(X[:10], groups=g[:10], time=t[:10]).shape == (10,)
 
 
+def test_slopes_three_coefficients_all_correlations_positive_definite():
+    rng = np.random.default_rng(5)
+    n, q = 3000, 60
+    X = rng.uniform(-1, 1, (n, 3))
+    g, t = rng.integers(0, q, n), rng.uniform(0, 1, n)
+    C = np.array([[1.0, 0.5, 0.3], [0.5, 0.6, 0.4], [0.3, 0.4, 0.3]])
+    B = rng.multivariate_normal(np.zeros(3), C, q)
+    y = f(X) + B[g, 0] + B[g, 1] * t + B[g, 2] * t ** 2 + rng.normal(0, 0.5, n)
+    m = LMMNN("slopes", slope_degree=2, estimate_cors=["01", "02", "12"], **QUICK).fit(X, y, groups=g, time=t)
+    R = np.eye(3)
+    for c, r in m.rho_.items():
+        R[int(c[0]), int(c[1])] = R[int(c[1]), int(c[0])] = r
+    assert np.linalg.eigvalsh(R).min() > 0
+    assert np.all(np.isfinite(m.random_effects_.to_numpy()))
+
+
 def test_spatial_kriging_at_new_locations():
     rng = np.random.default_rng(4)
     q = 60
