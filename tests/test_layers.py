@@ -137,3 +137,15 @@ def test_slope_correlations_initial_values_kept():
     np.testing.assert_allclose(layer.get_vars()[2], [0.3, -0.2, 0.4], atol=1e-6)
     with pytest.raises(ValueError, match='positive-definite'):
         NLL('slopes', 1.0, [1.0, 1.0, 1.0], rhos=[0.9, 0.9, -0.9], est_cors=['01', '02', '12'])
+
+
+@pytest.mark.parametrize('rhos, est_cors, match', [
+    ([0.1], ['10'], 'two digits'),
+    ([0.1], ['03'], 'two digits'),
+    ([0.1], ['0-1'], 'two digits'),
+    ([0.1, 0.2], ['01', '01'], 'unique'),
+    ([0.1], ['01', '02'], 'same length'),
+])
+def test_slope_est_cors_validated(rhos, est_cors, match):
+    with pytest.raises(ValueError, match=match):
+        NLL('slopes', 1.0, [1.0, 1.0, 1.0], rhos=np.array(rhos, np.float32), est_cors=est_cors)
