@@ -9,7 +9,7 @@ from tensorflow.keras import Model
 from tensorflow.keras.callbacks import EarlyStopping
 from tensorflow.keras.layers import Dense, Input
 
-from lmmnn.calc_b_hat import calc_b_hat, glmm_refit_variances
+from lmmnn.calc_b_hat import calc_b_hat, glmm_conditional_modes, glmm_refit_variances
 from lmmnn.layers import NLL
 from lmmnn.nn import _as_input, add_layers_functional
 from lmmnn.utils import get_dummies
@@ -47,10 +47,12 @@ class LMMNN(BaseEstimator):
         * ``'spatial'``: Gaussian-process random effect over 2-D ``coords`` with
           kernel ``sigma2_b0 * exp(-d**2 / (2 * sigma2_b1))``.
         * ``'glmm'``: binary response, logistic link, one or more (crossed) random
-          intercepts. With one, the loss uses Gauss-Hermite quadrature and the
-          random effects are posterior means; with several, the loss is the
-          Laplace approximation (as in ``lme4::glmer``) and the random effects
-          are conditional modes.
+          intercepts. The loss is the Laplace approximation (as in
+          ``lme4::glmer``) and the random effects are conditional modes (as
+          ``lme4::ranef`` returns). The paper's fixed 5-point Gauss-Hermite rule,
+          still used by the original ``reg_nn_*`` functions for one random
+          intercept, snaps the random effects to its grid once clusters have
+          more than a few dozen rows.
     hidden_units : sequence of int
         Sizes of the hidden layers of ``f``.
     dropout : float or sequence of float or None
@@ -69,7 +71,7 @@ class LMMNN(BaseEstimator):
         In ``'spatial'`` mode, the BLUP uses a random subsample of at most this
         many training rows (it needs a dense n x n solve).
     refit_variances : bool
-        ``'glmm'`` mode with several grouping variables only: after training,
+        ``'glmm'`` mode only: after training,
         re-estimate the variance components on the full training data with
         ``f(X)`` held fixed, by maximising the Laplace likelihood (as
         ``lme4::glmer`` does with ``f(X)`` as an offset), then predict the random
@@ -216,7 +218,7 @@ class LMMNN(BaseEstimator):
         f_out = Dense(1, name='f')(hidden)
         nll = NLL(self.mode, 1.0, np.ones(n_sig2bs, dtype=np.float32),
                   np.zeros(len(est_cors), dtype=np.float32), [], est_cors, False, dist_matrix,
-                  name='nll')(y_input, f_out, Z_inputs)
+                  glmm_method='laplace', name='nll')(y_input, f_out, Z_inputs)
         model = Model(inputs=[X_input, y_input] + Z_inputs, outputs=nll)
         model.compile(optimizer=keras.optimizers.Adam(self.learning_rate), jit_compile=False)
         self.fixed_model_ = Model(inputs=X_input, outputs=f_out)
@@ -253,11 +255,14 @@ class LMMNN(BaseEstimator):
         # BLUP of the random effects
         f_tr = self._f(X)
         self.sigma2_b_minibatch_ = dict(self.sigma2_b_)
-        if self.mode == 'glmm' and codes.shape[1] > 1 and self.refit_variances:
+        if self.mode == 'glmm' and self.refit_variances:
             sig2bs, _ = glmm_refit_variances([codes[:, k] for k in range(codes.shape[1])], qs, y, f_tr, sig2bs)
             self.sigma2_b_ = dict(zip(self.group_names_, sig2bs.tolist()))
         if self.mode == 'spatial':
             self._fit_spatial_blup(codes[:, 0], y - f_tr, dist_matrix, sig2bs)
+        elif self.mode == 'glmm':
+            b_hat = glmm_conditional_modes([codes[:, k] for k in range(codes.shape[1])], qs, y, f_tr, sig2bs)
+            self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
         else:
             X_df = pd.DataFrame({'z%d' % k: codes[:, k] for k in range(codes.shape[1])})
             if t is not None:

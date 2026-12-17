@@ -191,36 +191,24 @@ def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs
         Z_idxs = [X_train['z' + str(k)].values for k in range(len(qs))]
         b_hat = glmm_conditional_modes(Z_idxs, qs, y_train.values, y_pred_tr, sig2bs)
     elif mode == 'glmm':
+        # one random intercept: posterior mean of b_i on the paper's 5-point
+        # Gauss-Hermite grid, in log space (the plain form underflowed to 0/0 once
+        # a cluster had thousands of rows). The grid is not adaptive, so for large
+        # clusters b_i stays close to a grid point sqrt(2 sig2b) x_k; the LMMNN
+        # estimator uses Laplace conditional modes instead.
         nGQ = 5
         x_ks, w_ks = np.polynomial.hermite.hermgauss(nGQ)
-        a = np.unique(X_train['z0'])
-        b_hat_numerators = []
-        b_hat_denominators = []
-        q = qs[0]
-        for i in range(q):
-            if i in a:
-                i_vec = X_train['z0'] == i
-                y_i = y_train.values[i_vec]
-                f_i = y_pred_tr[i_vec]
-                yf = np.dot(y_i, f_i)
-                k_sum_num = 0
-                k_sum_den = 0
-                for k in range(nGQ):
-                    sqrt2_sigb_xk = np.sqrt(2) * np.sqrt(sig2bs[0]) * x_ks[k]
-                    y_sum_x = y_i.sum() * sqrt2_sigb_xk
-                    log_gamma_sum = np.sum(np.log(1 + np.exp(f_i + sqrt2_sigb_xk)))
-                    k_exp = np.exp(yf + y_sum_x - log_gamma_sum) * w_ks[k] / np.sqrt(np.pi)
-                    k_sum_num = k_sum_num + sqrt2_sigb_xk * k_exp
-                    k_sum_den = k_sum_den + k_exp
-                b_hat_numerators.append(k_sum_num)
-                if k_sum_den == 0.0:
-                    b_hat_denominators.append(1)
-                else:
-                    b_hat_denominators.append(k_sum_den)
-            else:
-                b_hat_numerators.append(0)
-                b_hat_denominators.append(1)
-        b_hat = np.array(b_hat_numerators) / np.array(b_hat_denominators)
+        s_k = np.sqrt(2) * np.sqrt(sig2bs[0]) * x_ks
+        z = X_train['z0'].values
+        y_all = y_train.values
+        b_hat = np.zeros(qs[0])
+        for i in np.unique(z):
+            i_vec = z == i
+            y_i, f_i = y_all[i_vec], y_pred_tr[i_vec]
+            log_k = (np.dot(y_i, f_i) + y_i.sum() * s_k
+                     - np.logaddexp(0, f_i[:, None] + s_k[None, :]).sum(0) + np.log(w_ks))
+            w = np.exp(log_k - log_k.max())
+            b_hat[i] = np.dot(w, s_k) / w.sum()
     elif mode == 'spatial':
         gZ_train = get_dummies(X_train['z0'].values, q_spatial)
         D = sig2bs_spatial[0] * np.exp(-dist_matrix / (2 * sig2bs_spatial[1]))
