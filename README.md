@@ -36,9 +36,11 @@ LMMNN(mode="glmm").fit(X, y01, groups=cluster)
 LMMNN(mode="glmm").fit(X, y01, groups=df[["school", "teacher"]])   # crossed: Laplace approximation
 ```
 
-With one grouping variable the GLMM loss uses Gauss-Hermite quadrature as in the paper. With several crossed
-grouping variables it uses the Laplace approximation (the quantity `lme4::glmer(nAGQ = 1)` maximises; tested
-against glmer) and the random effects are conditional modes. Because the loss is evaluated per minibatch, its
+The GLMM loss is the Laplace approximation (the quantity `lme4::glmer(nAGQ = 1)` maximises; tested against
+glmer), with one or several crossed grouping variables, and the random effects are conditional modes (what
+`lme4::ranef` returns). The paper's fixed 5-point Gauss-Hermite rule for one grouping variable, which the
+original `reg_nn_*` functions still use, is not adaptive: once a cluster has more than a few dozen rows the
+posterior of its random effect is narrower than the grid, and the predicted effects snap to grid points. Because the loss is evaluated per minibatch, its
 variance estimates are biased downward when a level has few observations in any one batch, so by default
 (`refit_variances=True`) the variances are re-estimated after training on the full training data with f(X) held
 fixed, by maximising the Laplace likelihood (what glmer does with f(X) as an offset), and the random effects are

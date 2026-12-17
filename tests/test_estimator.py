@@ -218,21 +218,15 @@ def test_blup_spatial_matches_dense_formula():
     np.testing.assert_allclose(m.predict_random_effects(coords=locs), b, rtol=1e-5, atol=1e-7)
 
 
-def test_blup_glmm_matches_quadrature_posterior_mean():
+def test_blup_glmm_single_group_is_laplace_conditional_mode():
+    from lmmnn.calc_b_hat import glmm_conditional_modes
     rng, X = _shuffled_data(14)
     n = len(X)
     g = rng.choice(["p", "d", "z", "a", "h", "k"], n)
     y = rng.integers(0, 2, n)
     m = LMMNN("glmm", **QUICK).fit(X, y, groups=g)
     eta = np.log(1 / (1 / m.predict(X, groups=g, include_random_effects=False) - 1))  # f(X)
-    s2b = m.sigma2_b_["group0"]
-    x_ks, w_ks = np.polynomial.hermite.hermgauss(5)
     cats = np.sort(np.unique(g))
-    expected = []
-    for c in cats:  # E[b | y_i] with the same 5-point Gauss-Hermite rule, in log space
-        y_i, f_i = y[g == c], eta[g == c]
-        bs = np.sqrt(2 * s2b) * x_ks
-        logw = y_i @ f_i + y_i.sum() * bs - np.logaddexp(0, f_i[:, None] + bs[None, :]).sum(0) + np.log(w_ks)
-        w = np.exp(logw - logw.max())
-        expected.append(np.sum(w * bs) / np.sum(w))
-    np.testing.assert_allclose(m.random_effects_.reindex(cats).to_numpy(), expected, rtol=1e-5, atol=1e-6)
+    codes = np.searchsorted(cats, g)
+    expected = glmm_conditional_modes([codes], [len(cats)], y, eta, [m.sigma2_b_["group0"]])
+    np.testing.assert_allclose(m.random_effects_.reindex(cats).to_numpy(), expected, rtol=1e-4, atol=1e-6)

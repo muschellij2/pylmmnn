@@ -84,9 +84,16 @@ class NLL(Layer):
     """
 
     def __init__(self, mode, sig2e, sig2bs, rhos=[], weibull_init=[], est_cors=[],
-                 Z_non_linear=False, dist_matrix=None, **kwargs):
+                 Z_non_linear=False, dist_matrix=None, glmm_method='quadrature', **kwargs):
         super().__init__(**kwargs)
         self.mode = mode
+        if glmm_method not in ('quadrature', 'laplace'):
+            raise ValueError("glmm_method must be 'quadrature' or 'laplace'")
+        # 'glmm' with one random intercept. 'quadrature': the paper's fixed 5-point
+        # Gauss-Hermite rule (inaccurate once clusters are large: the posterior of
+        # b_i is narrower than the grid). 'laplace': the Laplace approximation, as
+        # for several crossed random intercepts (the LMMNN estimator uses this).
+        self.glmm_method = glmm_method
         self.Z_non_linear = Z_non_linear
         self.est_cors = list(est_cors)
         self.sig2bs = self._weight('sig2bs', sig2bs, _clip_min(1e-18))
@@ -185,9 +192,10 @@ class NLL(Layer):
 
     def custom_loss_glm(self, y_true, y_pred, Z_idxs):
         """Logistic random-intercept NLL. One random intercept: Gauss-Hermite
-        quadrature per cluster in the minibatch, in log space with segment sums.
-        Several crossed random intercepts: Laplace approximation."""
-        if len(Z_idxs) > 1:
+        quadrature per cluster in the minibatch, in log space with segment sums,
+        unless glmm_method='laplace'. Several crossed random intercepts: Laplace
+        approximation."""
+        if len(Z_idxs) > 1 or self.glmm_method == 'laplace':
             return glmm_laplace_nll(y_true, y_pred, Z_idxs, self.sig2bs, self.laplace_iters)
         Z_idx = tf.reshape(tf.cast(Z_idxs[0], tf.int64), [-1])
         seg = Z_idx - tf.reduce_min(Z_idx)
