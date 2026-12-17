@@ -165,6 +165,8 @@ def test_slopes(layout, degree, est_cors, seed):
     y, f = _col(rng.normal(size=n)), rng.normal(size=(n, 1)).astype(np.float32)
     Zt = [_col(z, tf.int64), _col(t)]
     new = NLL('slopes', sig2e, sig2bs, rhos=rhos, est_cors=est_cors)
+    if est_cors:  # the correlations the new layer computes from its parameters (float32 round trip)
+        rhos = new.rhos.numpy()
     ref = _Ref('slopes', sig2e, sig2bs, rhos=rhos if est_cors else None, est_cors=est_cors)
     l_ref, g_ref = _loss_and_grads(ref.custom_loss_lm, ref.variables(), y, f, Zt)
     if est_cors:
