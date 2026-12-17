@@ -23,6 +23,54 @@ class _Clip(keras.constraints.Constraint):
         return {"min_value": self.min_value, "max_value": self.max_value}
 
 
+def _corr_cholesky(raw, pairs, n):
+    """Rows of the lower Cholesky factor L of a correlation matrix R = L L^T.
+
+    Row r is v / |v| with v_r = 1; for c < r, v_c is the free parameter
+    raw[pairs[(c, r)]] if that correlation is estimated, otherwise it is solved
+    from sum_{k <= c} v_k L_ck = 0 so that R_cr is exactly 0. Every positive-
+    definite correlation matrix with those zeros is reached (v = L_r / L_rr), and
+    every raw vector gives one. Works on NumPy arrays and TF tensors.
+    """
+    sqrt = np.sqrt if isinstance(raw, np.ndarray) else tf.sqrt
+    L = []
+    for r in range(n):
+        v = []
+        for c in range(r):
+            if (c, r) in pairs:
+                v.append(raw[pairs[(c, r)]])
+            else:
+                v.append(-sum(v[k] * L[c][k] for k in range(c)) / L[c][c] if c else 0.0)
+        v.append(1.0)
+        norm = sqrt(sum(x * x for x in v))
+        L.append([x / norm for x in v])
+    return L
+
+
+def _raw_to_rhos(raw, pairs, n):
+    L = _corr_cholesky(raw, pairs, n)
+    out = [None] * len(pairs)
+    for (c, r), k in pairs.items():
+        out[k] = sum(L[r][i] * L[c][i] for i in range(c + 1))
+    return np.array(out) if isinstance(raw, np.ndarray) else tf.stack(out)
+
+
+def _rhos_to_raw(rhos, pairs, n):
+    """Inverse of _raw_to_rhos: raw = L_rc / L_rr from the Cholesky factor of R."""
+    rhos = np.asarray(rhos, dtype=np.float64).reshape(-1)
+    R = np.eye(n)
+    for (c, r), k in pairs.items():
+        R[c, r] = R[r, c] = rhos[k]
+    try:
+        L = np.linalg.cholesky(R)
+    except np.linalg.LinAlgError:
+        raise ValueError("the initial correlations do not form a positive-definite matrix")
+    raw = np.zeros(len(pairs))
+    for (c, r), k in pairs.items():
+        raw[k] = L[r, c] / L[r, r]
+    return raw.astype(np.float32)
+
+
 def _clip_min(min_value):
     return _Clip(min_value)
 
@@ -104,7 +152,12 @@ class NLL(Layer):
                 self.max_loc = dist_matrix.shape[1] - 1
                 self.spatial_delta = int(0.0 * dist_matrix.shape[1])
         if self.mode == 'slopes' and len(self.est_cors) > 0:
-            self.rhos = self._weight('rhos', rhos, _Clip(-1.0, 1.0))
+            # correlations through an unconstrained Cholesky parameterisation of the
+            # correlation matrix (see _correlations): always positive definite, with
+            # correlations not in est_cors held at exactly 0
+            self.n_re = int(np.asarray(sig2bs).size)
+            self._cor_pairs = {(int(c[0]), int(c[1])): k for k, c in enumerate(self.est_cors)}
+            self.rhos_raw = self._weight('rhos_raw', _rhos_to_raw(rhos, self._cor_pairs, self.n_re), None)
         if self.mode == 'glmm':
             # one random intercept: 5-point Gauss-Hermite quadrature (as in the paper);
             # several (crossed) random intercepts: Laplace approximation
@@ -121,6 +174,11 @@ class NLL(Layer):
                                initializer=keras.initializers.Constant(value),
                                constraint=constraint, trainable=True)
 
+    @property
+    def rhos(self):
+        """The estimated correlations, in ``est_cors`` order."""
+        return _raw_to_rhos(self.rhos_raw, self._cor_pairs, self.n_re)
+
     def get_vars(self):
         if self.mode in ['intercepts', 'spatial', 'spatial_embedded', 'spatial_and_categoricals']:
             return self.sig2e.numpy(), self.sig2bs.numpy(), [], []
@@ -128,7 +186,7 @@ class NLL(Layer):
             return None, self.sig2bs.numpy(), [], []
         if self.mode == 'survival':
             return None, self.sig2bs.numpy(), [], [self.weibull_lambda.numpy(), self.weibull_nu.numpy()]
-        if hasattr(self, 'rhos'):
+        if hasattr(self, 'rhos_raw'):
             return self.sig2e.numpy(), self.sig2bs.numpy(), self.rhos.numpy(), []
         return self.sig2e.numpy(), self.sig2bs.numpy(), [], []
 
@@ -164,6 +222,7 @@ class NLL(Layer):
             t = tf.reshape(tf.cast(Z_idxs[1], tf.float32), [-1, 1])
             n_sig2bs = self.sig2bs.shape[0]
             Z_list = [Z0] + [(t ** k) * Z0 for k in range(1, n_sig2bs)]
+            rhos = self.rhos if self.est_cors else None
             for k in range(n_sig2bs):
                 for j in range(n_sig2bs):
                     if k == j:
@@ -172,7 +231,7 @@ class NLL(Layer):
                         rho_symbol = ''.join(map(str, sorted([k, j])))
                         if rho_symbol not in self.est_cors:
                             continue
-                        rho = self.rhos[self.est_cors.index(rho_symbol)]
+                        rho = rhos[self.est_cors.index(rho_symbol)]
                         sig = rho * tf.math.sqrt(self.sig2bs[k]) * tf.math.sqrt(self.sig2bs[j])
                     V += sig * tf.matmul(Z_list[j], Z_list[k], transpose_b=True)
         if self.mode in ['spatial', 'spatial_and_categoricals']:
