@@ -260,7 +260,7 @@ def test_theta_at_bound_has_no_standard_error():
 def test_layer_negbin_theta_weight_and_config():
     layer = NLL('glmm', None, np.array([0.5, 0.2], np.float32), family='negbin', glmm_method='laplace',
                 theta=3.0, name='nll')
-    assert [w.name for w in layer.weights] == ['sig2bs', 'log_theta']
+    assert [w.name.split(':')[0] for w in layer.weights] == ['sig2bs', 'log_theta']  # Keras 2 adds ':0'
     np.testing.assert_allclose(layer.get_vars()[3], [3.0], rtol=1e-6)
     clone = NLL.from_config(layer.get_config())
     assert clone.family == 'negbin'
@@ -271,7 +271,7 @@ def test_layer_negbin_theta_weight_and_config():
     # families without dispersion have no extra weight (saved models are unchanged)
     for family in ('binomial', 'poisson', 'binomial_probit'):
         other = NLL('glmm', None, np.array([0.5], np.float32), family=family)
-        assert [w.name for w in other.weights] == ['sig2bs'] and other.theta is None
+        assert [w.name.split(':')[0] for w in other.weights] == ['sig2bs'] and other.theta is None
         assert other.get_vars()[3] == []
 
 
