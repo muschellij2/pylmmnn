@@ -92,10 +92,20 @@ class LMMNN(BaseEstimator):
         estimate, e.g. ``['01']`` for intercept-slope. Others are fixed at 0.
     batch_size, epochs, patience, learning_rate, validation_split
         Training settings. Training data are sorted by group so each minibatch
-        holds whole clusters (as in the paper). The validation rows (a fraction
-        ``validation_split``) are drawn at random within groups, keeping at least
-        one training row per group, so early stopping judges the network on
-        groups it has seen. ``patience=None`` disables early stopping.
+        holds whole clusters (as in the paper). ``patience=None`` disables early
+        stopping.
+    validation_strategy : {'within_groups', 'whole_groups'}
+        How the fraction ``validation_split`` of rows is held out for early
+        stopping (levels of the first grouping factor; locations in 'spatial'
+        mode). ``'within_groups'`` (default): rows drawn at random within
+        groups, keeping at least one training row per group, so the network is
+        judged on groups it has seen. ``'whole_groups'``: whole randomly chosen
+        groups are held out, which assesses prediction for new groups; their
+        validation loss can bottom out within a few epochs while f is still
+        improving, so with ``restore_best_weights`` the restored network may be
+        undertrained. In both cases the post-fit variance refit and the random
+        effects use all rows, including the validation rows (their residuals
+        are out of sample for f).
     restore_best_weights : bool
         With early stopping, return the weights (network and variance
         components) from the epoch with the best monitored loss rather than
@@ -149,6 +159,7 @@ class LMMNN(BaseEstimator):
     def __init__(self, mode='intercepts', family='binomial', hidden_units=(100, 50, 25, 12), dropout=None,
                  activation='relu', slope_degree=1, estimate_cors=(), batch_size=100,
                  epochs=100, patience=10, learning_rate=0.001, validation_split=0.1,
+                 validation_strategy='within_groups',
                  restore_best_weights=True, max_n_blup=10000, refit_variances=True,
                  variance_tol=0.2, random_state=None, verbose=0):
         self.mode = mode
@@ -163,6 +174,7 @@ class LMMNN(BaseEstimator):
         self.patience = patience
         self.learning_rate = learning_rate
         self.validation_split = validation_split
+        self.validation_strategy = validation_strategy
         self.restore_best_weights = restore_best_weights
         self.max_n_blup = max_n_blup
         self.refit_variances = refit_variances
@@ -212,13 +224,21 @@ class LMMNN(BaseEstimator):
         return C
 
     def _validation_mask(self, group):
-        """Boolean mask of validation rows: a fraction validation_split drawn at
-        random within each group of ``group``, never a group's last training row."""
+        """Boolean mask of validation rows (see ``validation_strategy``)."""
+        if self.validation_strategy not in ('within_groups', 'whole_groups'):
+            raise ValueError("validation_strategy must be 'within_groups' or 'whole_groups'")
         n = group.shape[0]
         val = np.zeros(n, dtype=bool)
         if not self.validation_split:
             return val
         rng = np.random.default_rng(self.random_state)
+        if self.validation_strategy == 'whole_groups':
+            levels, counts = np.unique(group, return_counts=True)
+            perm = rng.permutation(len(levels))
+            # smallest prefix of shuffled groups reaching the fraction; never all groups
+            k = int(np.searchsorted(np.cumsum(counts[perm]), n * self.validation_split)) + 1
+            k = min(k, len(levels) - 1)
+            return np.isin(group, levels[perm[:k]])
         val[rng.permutation(n)[:int(round(n * self.validation_split))]] = True
         # give back one row to any group left without training rows
         _, first = np.unique(group, return_index=True)

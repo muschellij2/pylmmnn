@@ -169,3 +169,15 @@ def test_validation_keeps_singleton_groups_in_training():
     y = X[:, 0] + rng.normal(size=g.size)
     est = LMMNN(**dict(FAST, epochs=1, patience=None, validation_split=0.5)).fit(X, y, groups=g)
     assert not np.isin(g[est.validation_index_], np.arange(30)).any()
+
+
+def test_validation_whole_groups_holds_out_complete_groups(data):
+    X, y, g = data
+    est = LMMNN(**dict(FAST, epochs=1, patience=None, validation_strategy='whole_groups')).fit(X, y, groups=g)
+    vi = est.validation_index_
+    held = np.unique(g[vi])
+    train = np.setdiff1d(np.arange(g.size), vi)
+    assert not np.isin(g[train], held).any()           # no group on both sides
+    assert vi.size >= 0.1 * g.size and held.size < len(np.unique(g))
+    with pytest.raises(ValueError, match='validation_strategy'):
+        LMMNN(**dict(FAST, epochs=1, validation_strategy='nope')).fit(X, y, groups=g)
