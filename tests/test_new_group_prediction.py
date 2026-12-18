@@ -288,3 +288,34 @@ def test_argument_validation(glmm_fit):
         m.predict(X[:2], groups=G[:2], new_groups='bogus')
     with pytest.raises(ValueError):
         m.predict(X[:2], groups=G[:2], include_random_effects=False, return_std=True)
+
+
+def test_marginal_mean_probit_and_negbin():
+    from scipy.stats import norm
+    rng = np.random.default_rng(11)
+    eta, var = np.array([-1.2, 0.0, 0.7]), np.array([0.5, 2.0, 1.0])
+    u = rng.normal(size=(400000, 1)) * np.sqrt(var)
+    np.testing.assert_allclose(glmm_marginal_mean(eta, var, 'binomial_probit'),
+                               norm.cdf(eta + u).mean(axis=0), atol=3e-3)
+    np.testing.assert_allclose(glmm_marginal_mean(eta, var, 'negbin'), np.exp(eta + var / 2), rtol=1e-14)
+
+
+@pytest.mark.parametrize('family,theta', [('binomial_probit', None), ('negbin', 2.0)])
+def test_glmm_posterior_var_new_families_match_dense(family, theta):
+    rng = np.random.default_rng(12)
+    qs, n = (8, 5), 300
+    Z = _crossed(rng, qs, n)
+    s2b = np.array([0.5, 0.8])
+    f = rng.normal(0, 0.5, n)
+    eta = f + sum(rng.normal(0, np.sqrt(s), q)[z] for s, q, z in zip(s2b, qs, Z))
+    if family == 'negbin':
+        y = rng.negative_binomial(theta, theta / (theta + np.exp(eta)))
+    else:
+        from scipy.stats import norm
+        y = rng.binomial(1, norm.cdf(eta))
+    b = glmm_conditional_modes(Z, qs, y, f, s2b, family=family, theta=theta)
+    Zd = _dense_Z(Z, qs)
+    W = GLMM_FAMILIES[family]['W'](np.asarray(y, float), f + Zd @ b, theta)
+    ref = np.diag(np.linalg.inv(Zd.T @ (W[:, None] * Zd) + np.diag(1 / np.repeat(s2b, qs))))
+    np.testing.assert_allclose(glmm_posterior_var(Z, qs, y, f, s2b, b, family=family, theta=theta), ref,
+                               rtol=1e-10)
