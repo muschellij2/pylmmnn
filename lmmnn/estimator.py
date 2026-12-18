@@ -110,11 +110,13 @@ class LMMNN(BaseEstimator):
         maximises the exact Gaussian likelihood (``lme4::lmer(REML = FALSE)``
         with ``f(X)`` as an offset); in ``'glmm'`` mode the Laplace likelihood
         (``lme4::glmer``). The variances learnt by SGD lag the network: when
-        early stopping ends training they have usually not converged. In
-        ``'glmm'`` mode they are also noisy, and can be biased downward when a
-        level has few rows in any one minibatch. The SGD estimates are kept in
-        ``sigma2_e_minibatch_`` / ``sigma2_b_minibatch_`` and their relative
-        distance from the refit in ``variance_gap_``.
+        early stopping ends training they have usually not converged, and the
+        minibatch loss biases them, upward or downward depending on the data
+        and batching. The SGD estimates are kept in ``sigma2_e_minibatch_`` /
+        ``sigma2_b_minibatch_`` and their relative distance from the refit in
+        ``variance_gap_``. **In 'slopes' and 'spatial' modes there is no refit
+        yet:** ``sigma2_e_``, ``sigma2_b_``, ``rho_`` and ``spatial_params_``
+        are the minibatch (SGD) estimates, and this argument has no effect.
     variance_tol : float
         With ``refit_variances=False``, warn when a variance learnt by SGD differs
         from the full-data estimate by more than this relative amount.
