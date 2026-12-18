@@ -186,8 +186,12 @@ def test_spatial(layout, seed):
     Zt = [_col(z, tf.int64)]
     new = NLL('spatial', sig2e, sig2bs, dist_matrix=dist)
     ref = _Ref('spatial', sig2e, sig2bs, dist_matrix=dist)
+    # the new layer builds the batch kernel over the locations present only; in
+    # float32 that changes summation order, so the small lengthscale gradient can
+    # differ by ~1e-5 of the largest gradient
     _assert_same(_loss_and_grads(new.custom_loss_lm, _new_vars(new), y, f, Zt),
-                 _loss_and_grads(ref.custom_loss_lm, ref.variables(), y, f, Zt), rtol=1e-4)
+                 _loss_and_grads(ref.custom_loss_lm, ref.variables(), y, f, Zt), rtol=1e-4,
+                 grad_atol={'sig2bs': 2e-5})
 
 
 def _glmm_numpy64(y, f, z, sig2b):
