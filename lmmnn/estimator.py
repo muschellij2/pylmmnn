@@ -208,6 +208,10 @@ class LMMNN(BaseEstimator):
                 raise ValueError("mode=%r supports a single grouping variable" % self.mode)
             self.group_names_ = [str(c) for c in G.columns]
             self.categories_ = [pd.Index(pd.unique(G.iloc[:, k])).sort_values() for k in range(G.shape[1])]
+            for name, cats in zip(self.group_names_, self.categories_):
+                if len(cats) < 2:
+                    raise ValueError("grouping factor %r has %d level; a random effect needs at "
+                                     "least 2" % (name, len(cats)))
         elif G.shape[1] != len(self.categories_):
             raise ValueError("`groups` must have %d columns" % len(self.categories_))
         # unseen levels -> -1
@@ -380,6 +384,15 @@ class LMMNN(BaseEstimator):
 
         # variance components
         sig2e, sig2bs, rhos, _ = model.get_layer('nll').get_vars()
+        at_floor = [k for k, v in zip(range(np.size(sig2bs)), np.atleast_1d(sig2bs)) if v <= 1e-10]
+        if sig2e is not None and float(sig2e) <= 1e-10:
+            at_floor.append('residual')
+        if at_floor:
+            warnings.warn(
+                "Variance(s) %s learnt by SGD reached the lower bound (1e-18): an estimate of "
+                "zero, reported as such%s." % (at_floor, '; the full-data refit re-estimates them'
+                                                 if self.mode in ('intercepts', 'glmm') and self.refit_variances
+                                                 else ''), RuntimeWarning, stacklevel=2)
         sig2bs = np.asarray(sig2bs, dtype=np.float64)
         self.sigma2_e_ = None if sig2e is None else float(sig2e)
         self.rho_ = {}

@@ -193,6 +193,15 @@ class NLL(Layer):
                  Z_non_linear=False, dist_matrix=None, family='binomial', glmm_method='quadrature',
                  **kwargs):
         super().__init__(**kwargs)
+        self._init_config = dict(
+            mode=mode, sig2e=None if sig2e is None else np.asarray(sig2e, np.float64).tolist(),
+            sig2bs=np.asarray(sig2bs, np.float64).tolist(), rhos=np.asarray(rhos, np.float64).tolist(),
+            weibull_init=np.asarray(weibull_init, np.float64).tolist(), est_cors=list(est_cors),
+            Z_non_linear=bool(Z_non_linear),
+            dist_matrix=None if dist_matrix is None else np.asarray(dist_matrix, np.float64).tolist(),
+            family=family, glmm_method=glmm_method)
+        if dist_matrix is not None:
+            dist_matrix = np.asarray(dist_matrix, dtype=np.float32)  # also when rebuilt from a config list
         self.mode = mode
         if family not in GLMM_FAMILIES:
             raise ValueError("family must be one of %s" % (tuple(GLMM_FAMILIES),))
@@ -230,6 +239,15 @@ class NLL(Layer):
         if self.mode == 'survival':
             self.weibull_lambda = self._weight('weibull_lambda', weibull_init[0], _clip_min(1e-5))
             self.weibull_nu = self._weight('weibull_nu', weibull_init[1], _clip_min(1e-5))
+
+    def get_config(self):
+        """Constructor arguments (initial values; the trained values are weights),
+        so the layer, and a model using it, can be rebuilt with from_config /
+        keras.models.load_model(..., custom_objects={'NLL': NLL}). The distance
+        matrix of the spatial modes is stored in full."""
+        config = super().get_config()
+        config.update(self._init_config)
+        return config
 
     def _weight(self, name, value, constraint):
         value = np.asarray(value, dtype=np.float32)
@@ -298,10 +316,12 @@ class NLL(Layer):
                         sig = rho * tf.math.sqrt(self.sig2bs[k]) * tf.math.sqrt(self.sig2bs[j])
                     V += sig * tf.matmul(Z_list[j], Z_list[k], transpose_b=True)
         if self.mode in ['spatial', 'spatial_and_categoricals']:
-            min_Z = tf.reduce_min(Z_idxs[0])
-            max_Z = tf.reduce_max(Z_idxs[0])
-            D = self.getD(min_Z, max_Z)
-            Z = self.getZ(N, Z_idxs[0], min_Z, max_Z)
+            # kernel over the locations present in the batch only (not the whole
+            # range of location codes between its min and max): same V, less memory
+            locs, local = tf.unique(tf.reshape(tf.cast(Z_idxs[0], tf.int32), [-1]))
+            M = tf.gather(tf.gather(self.dist_matrix, locs, axis=0), locs, axis=1)
+            D = self.sig2bs[0] * tf.math.exp(-M / (2 * self.sig2bs[1]))
+            Z = tf.one_hot(local, tf.shape(locs)[0], dtype=tf.float32)
             V += tf.matmul(Z, tf.matmul(D, Z, transpose_b=True))
         resid = y_true - y_pred
         if self.Z_non_linear:
