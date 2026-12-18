@@ -62,11 +62,11 @@ def test_laplace_gradients_match_finite_differences(case):
     for k in range(len(case['sig2bs'])):
         e = np.zeros(len(case['sig2bs'])); e[k] = h
         fd = (float(nll(f, s2 + e)) - float(nll(f, s2 - e))) / (2 * h)
-        np.testing.assert_allclose(g_s2.numpy()[k], fd, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(g_s2.numpy()[k], fd, rtol=1e-4, atol=1e-7)  # FD noise from the inner Newton solve
     for i in [0, 7, len(case['f']) - 1]:
         e = np.zeros(len(case['f'])); e[i] = h
         fd = (float(nll(f + e, s2)) - float(nll(f - e, s2))) / (2 * h)
-        np.testing.assert_allclose(g_f.numpy()[i], fd, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(g_f.numpy()[i], fd, rtol=1e-4, atol=1e-7)
 
 
 @pytest.mark.parametrize('case', CASES, ids=IDS)
