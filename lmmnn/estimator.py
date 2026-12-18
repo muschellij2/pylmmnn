@@ -11,7 +11,8 @@ from tensorflow.keras.layers import Dense, Input
 
 import warnings
 
-from lmmnn.calc_b_hat import (GLMM_FAMILIES, calc_b_hat, glmm_conditional_modes, glmm_refit_variances,
+from lmmnn.calc_b_hat import (GLMM_FAMILIES, calc_b_hat, glmm_conditional_modes, glmm_marginal_mean,
+                              glmm_posterior_var, glmm_refit_variances, lmm_posterior_var,
                               lmm_refit_variances)
 from lmmnn.inference import (LOGISTIC_VARIANCE, glmm_variance_cov, icc_table, lmm_variance_cov,
                               variance_table)
@@ -62,7 +63,9 @@ class LMMNN(BaseEstimator):
     network, ``b ~ N(0, D)`` are random effects and ``e ~ N(0, sigma2_e I)``.
     ``f``'s weights and the variance components are fit jointly with SGD on the
     minibatch NLL; after training the random effects are predicted by their
-    BLUP, ``b_hat = D Z' V^-1 (y - f(X))``.
+    BLUP, ``b_hat = D Z' V^-1 (y - f(X))``. In 'glmm' mode ``predict`` returns,
+    by default, the population mean for rows with levels unseen in training
+    (integrating over their random effects); see ``predict(new_groups=...)``.
 
     Parameters
     ----------
@@ -172,6 +175,17 @@ class LMMNN(BaseEstimator):
     rho_ : dict of estimated correlations ('slopes' mode)
     spatial_params_ : dict with 'sigma2' and 'lengthscale2' ('spatial' mode)
     random_effects_ : predicted random effects (Series / DataFrame per mode)
+    random_effects_var_ : posterior variances of the random effects, same layout
+        as ``random_effects_`` ('intercepts' and 'glmm' modes; None otherwise).
+        Gaussian: diag((Z'Z / sigma2_e + D^-1)^-1); 'glmm': the Laplace
+        approximation diag((Z'WZ + D^-1)^-1) at the conditional modes (lme4's
+        ``condVar``). They condition on the estimated variances and f(X). With
+        crossed factors this takes a dense inverse over the levels of all factors
+        but the largest; above 4000 such levels it falls back to sparse LU
+        solves, one per level, which is slow. ``predict(return_std=True)`` and
+        ``predict_random_effects(return_var=True)`` turn them into per-row
+        variances; ``predict(new_groups=...)`` sets how 'glmm' predicts unseen
+        levels.
     model_ : the Keras training model (includes the NLL layer)
     fixed_model_ : the Keras model for ``f(X)`` alone
     history_ : Keras History
@@ -463,11 +477,14 @@ class LMMNN(BaseEstimator):
                         "larger learning rate." % (worst, sgd[worst], refit[worst],
                                                     100 * self.variance_gap_[worst]),
                         RuntimeWarning, stacklevel=2)
+        self.random_effects_var_ = None
         if self.mode == 'spatial':
             self._fit_spatial_blup(codes[:, 0], y - f_tr, dist_matrix, sig2bs)
         elif self.mode == 'glmm':
             b_hat = glmm_conditional_modes(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info)
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
+            self._set_posterior_var(lambda: glmm_posterior_var(z_list, qs, f_tr, sig2bs, b_hat,
+                                                                family=self.family), qs)
         else:
             X_df = pd.DataFrame({'z%d' % k: codes[:, k] for k in range(codes.shape[1])})
             if t is not None:
@@ -476,6 +493,8 @@ class LMMNN(BaseEstimator):
                                None, self.mode, np.atleast_1d(rhos) if est_cors else [], est_cors, None, [],
                                self.max_n_blup, info=info)
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
+            if self.mode == 'intercepts':
+                self._set_posterior_var(lambda: lmm_posterior_var(z_list, qs, sig2e, sig2bs), qs)
         self._record_convergence(info)
         return self
 
@@ -577,28 +596,39 @@ class LMMNN(BaseEstimator):
             cols = ['intercept'] + ['time' if j == 1 else 'time^%d' % j for j in range(1, self.slope_degree + 1)]
             self.random_effects_ = pd.DataFrame(b_hat.reshape((len(cols), q)).T, index=self.categories_[0], columns=cols)
         else:
-            out, start = {}, 0
-            for name, cats, q in zip(self.group_names_, self.categories_, qs):
-                out[name] = pd.Series(b_hat[start:start + q], index=cats, name=name)
-                start += q
-            self.random_effects_ = out[self.group_names_[0]] if len(out) == 1 else out
+            self.random_effects_ = self._per_factor(b_hat, qs)
+
+    def _set_posterior_var(self, compute, qs):
+        """Set ``random_effects_var_``; a failure warns and leaves it None."""
+        try:
+            self.random_effects_var_ = self._per_factor(compute(), qs)
+        except Exception as e:  # noqa: BLE001  (posterior variances must not break a fit)
+            warnings.warn("Could not compute posterior variances of the random effects (%r)." % (e,),
+                          RuntimeWarning, stacklevel=3)
+
+    def _per_factor(self, values, qs):
+        """Split a stacked vector [factor 0 (qs[0]), factor 1, ...] into a Series per
+        grouping factor (a dict of them with crossed factors, as ``random_effects_``)."""
+        values = np.asarray(values, dtype=np.float64).reshape(-1)
+        out, start = {}, 0
+        for name, cats, q in zip(self.group_names_, self.categories_, qs):
+            out[name] = pd.Series(values[start:start + q], index=cats, name=name)
+            start += q
+        return out[self.group_names_[0]] if len(out) == 1 else out
 
     # ----------------------------------------------------------------- predict
     def _f(self, X):
         return self.fixed_model_.predict(_as_input(X), batch_size=max(self.batch_size, 1024), verbose=0).reshape(-1)
 
-    def predict_random_effects(self, X=None, groups=None, time=None, coords=None):
-        """Z b_hat for new rows (unseen groups get 0)."""
-        if X is not None:
-            n = self._check_X(X).shape[0]
-        elif self.mode == 'spatial':
-            n = np.asarray(coords).shape[0]
-        else:
-            n = _as_2d_frame(groups, 'group').shape[0]
+    def _random_part(self, n, groups=None, time=None, coords=None):
+        """Per row: Z b_hat over the seen levels, the summed posterior variance of
+        those levels' effects (None if unavailable) and the summed prior variance
+        s2b_k of the factors whose level is unseen (0 for 'slopes' / 'spatial')."""
+        zeros = np.zeros(n)
         if self.mode == 'spatial':
             C = self._check_coords(coords, n)
             K = self.spatial_params_['sigma2'] * np.exp(-cdist(C, self.locations_, 'sqeuclidean') / (2 * self.spatial_params_['lengthscale2']))
-            return K @ self._spatial_u
+            return K @ self._spatial_u, None, zeros
         codes = self._encode_groups(groups, n, fit=False)
         if self.mode == 'slopes':
             t = self._check_time(time, n)
@@ -607,25 +637,108 @@ class LMMNN(BaseEstimator):
             out = np.zeros(n)
             powers = np.vstack([t ** j for j in range(B.shape[1])]).T
             out[seen] = np.sum(B[codes[seen, 0]] * powers[seen], axis=1)
-            return out
-        effects = self.random_effects_ if isinstance(self.random_effects_, dict) else {self.group_names_[0]: self.random_effects_}
-        out = np.zeros(n)
+            return out, None, zeros
+        def as_dict(a):
+            return a if isinstance(a, dict) else {self.group_names_[0]: a}
+        effects = as_dict(self.random_effects_)
+        post = getattr(self, 'random_effects_var_', None)
+        post = None if post is None else as_dict(post)
+        zb, post_var, prior_var = np.zeros(n), np.zeros(n), np.zeros(n)
         for k, name in enumerate(self.group_names_):
-            b = effects[name].to_numpy()
             seen = codes[:, k] >= 0
-            out[seen] += b[codes[seen, k]]
-        return out
+            zb[seen] += effects[name].to_numpy()[codes[seen, k]]
+            if post is not None:
+                post_var[seen] += post[name].to_numpy()[codes[seen, k]]
+            prior_var[~seen] += self.sigma2_b_[name]
+        return zb, (post_var if post is not None else None), prior_var
 
-    def predict(self, X, groups=None, time=None, coords=None, include_random_effects=True):
+    def _n_rows(self, X, groups, coords):
+        if X is not None:
+            return self._check_X(X).shape[0]
+        if self.mode == 'spatial':
+            return np.asarray(coords).shape[0]
+        return _as_2d_frame(groups, 'group').shape[0]
+
+    def _check_var_available(self, what):
+        if self.mode not in ('intercepts', 'glmm') or getattr(self, 'random_effects_var_', None) is None:
+            raise NotImplementedError("%s needs the posterior variances of the random effects, available "
+                                      "in 'intercepts' and 'glmm' modes only (mode=%r)" % (what, self.mode))
+
+    def predict_random_effects(self, X=None, groups=None, time=None, coords=None, return_var=False):
+        """Z b_hat for new rows (on the linear-predictor scale); levels not seen in
+        training get b = 0.
+
+        return_var : bool
+            Also return the per-row predictive variance of the random part Z b
+            ('intercepts' and 'glmm' modes only; NotImplementedError otherwise):
+            the sum over grouping factors of the level's posterior variance from
+            ``random_effects_var_``, or of the prior variance ``sigma2_b_[k]`` for
+            an unseen level. With crossed factors the posterior covariance between
+            the effects of different factors is ignored (as lme4's per-term
+            ``condVar``). The variances condition on the estimated variance
+            components and on f(X): they omit the uncertainty in both.
+
+        Returns ``zb`` or ``(zb, var)``.
+        """
+        if return_var:
+            self._check_var_available('return_var')
+        zb, post_var, prior_var = self._random_part(self._n_rows(X, groups, coords), groups, time, coords)
+        if return_var:
+            return zb, post_var + prior_var
+        return zb
+
+    def predict(self, X, groups=None, time=None, coords=None, include_random_effects=True,
+                new_groups='marginal', return_std=False):
         """Predict f(X) + Z b_hat; for 'glmm', on the response scale (the
-        probability that y = 1 for 'binomial', the mean count for 'poisson')."""
+        probability that y = 1 for 'binomial', the mean count for 'poisson').
+
+        new_groups : {'marginal', 'zero'}
+            'glmm' mode only, for rows with a level not seen in training (its
+            random effect is unknown, b_k ~ N(0, sigma2_b_[k])). ``'marginal'``
+            (default) returns the mean over the unseen factors' effects, the
+            population mean for a new group: ``exp(eta + sum s2b_k / 2)`` for
+            'poisson' and E[logistic(eta + u)], u ~ N(0, sum s2b_k), by 30-point
+            Gauss-Hermite quadrature for 'binomial'. eta = f(X) plus the effects of
+            the row's seen levels, so a row with one crossed level seen and one
+            unseen integrates over the unseen factor only. ``'zero'`` sets unseen
+            effects to 0 and returns g^-1(eta), the response of a typical (median)
+            new group, as ``lme4::predict(allow.new.levels = TRUE)`` does; it is
+            smaller than the population mean for 'poisson' and pulled away from
+            0.5 relative to it for 'binomial'. Rows whose levels are all seen are
+            the same under both. Other modes are linear in b, so both give f(X).
+        return_std : bool
+            Also return the per-row predictive standard deviation of the random
+            part Z b, on the linear-predictor (link) scale; see
+            ``predict_random_effects(return_var=True)``. 'intercepts' and 'glmm'
+            modes only; needs ``include_random_effects=True``. It excludes the
+            residual variance and the uncertainty in f(X) and in the variance
+            estimates.
+
+        Returns ``pred`` or ``(pred, std)``.
+        """
+        if new_groups not in ('marginal', 'zero'):
+            raise ValueError("new_groups must be 'marginal' or 'zero'")
+        if return_std:
+            if not include_random_effects:
+                raise ValueError("return_std=True needs include_random_effects=True")
+            self._check_var_available('return_std')
         X = self._check_X(X)
         eta = self._f(X)
+        std = None
+        prior_var = np.zeros(eta.shape[0])
         if include_random_effects:
-            eta = eta + self.predict_random_effects(X, groups=groups, time=time, coords=coords)
+            zb, post_var, prior_var = self._random_part(X.shape[0], groups, time, coords)
+            eta = eta + zb
+            if return_std:
+                std = np.sqrt(post_var + prior_var)
         if self.mode == 'glmm':
-            return np.exp(eta) if self.family == 'poisson' else 1.0 / (1.0 + np.exp(-eta))
-        return eta
+            if new_groups == 'marginal':
+                pred = glmm_marginal_mean(eta, prior_var, family=self.family)
+            else:
+                pred = GLMM_FAMILIES[self.family]['mean'](eta)
+        else:
+            pred = eta
+        return (pred, std) if return_std else pred
 
     @property
     def variance_components_(self):

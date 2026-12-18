@@ -24,6 +24,8 @@ m.fit(X_train, y_train, groups=df_train[["school", "teacher"]])
 m.variance_components_          # {'residual': ..., 'school': ..., 'teacher': ...}
 m.random_effects_               # BLUPs, one pandas Series per grouping variable
 y_hat = m.predict(X_test, groups=df_test[["school", "teacher"]])   # unseen levels get b = 0
+y_hat, sd = m.predict(X_test, groups=df_test[["school", "teacher"]], return_std=True)  # sd of Z b
+m.random_effects_var_           # posterior variances of the BLUPs (lme4's condVar)
 
 # longitudinal: random intercept + random slope on time, with their correlation
 LMMNN(mode="slopes", slope_degree=1, estimate_cors=["01"]).fit(X, y, groups=subject, time=t)
@@ -34,6 +36,8 @@ LMMNN(mode="spatial").fit(X, y, coords=lonlat)
 # binary outcome, logistic random intercepts; predict() returns P(y = 1)
 LMMNN(mode="glmm").fit(X, y01, groups=cluster)
 LMMNN(mode="glmm").fit(X, y01, groups=df[["school", "teacher"]])   # crossed: Laplace approximation
+# for unseen levels predict() averages over their random effects (the population mean);
+# new_groups="zero" gives g^-1(f) with b = 0 instead, as lme4's predict(allow.new.levels = TRUE)
 ```
 
 The GLMM loss is the Laplace approximation (the quantity `lme4::glmer(nAGQ = 1)` maximises; tested against
