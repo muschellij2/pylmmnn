@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from scipy.special import gammaln
+from scipy.special import expit, gammaln
 import scipy.sparse.linalg  # noqa: F401  (sparse.linalg)
 
 from tensorflow.keras import Model
@@ -109,6 +109,119 @@ def _glmm_laplace_nll_full(Z, y, f, d, b0=None, family='binomial'):
     logdet = np.sum(np.log(np.abs(sparse.linalg.splu(M).U.diagonal())))  # M is SPD
     nll = -np.sum(fam['loglik'](y, eta)) + 0.5 * np.sum(b ** 2 / d) + 0.5 * logdet
     return nll, b
+
+
+# Posterior variances with crossed factors: the factor with the most levels is
+# eliminated exactly (its block of Z'WZ + D^-1 is diagonal) and the Schur complement
+# over the other factors' levels is inverted densely, if those levels number at most
+# SCHUR_MAX_Q; otherwise the diagonal of the inverse is found by sparse LU solves.
+SCHUR_MAX_Q = 4000
+
+
+def _lu_diag_of_inverse(M, block=256):
+    """Diagonal of M^-1 (sparse, nonsingular) by one sparse LU factorisation and
+    solves against blocks of identity columns (M.shape[0] solves in all)."""
+    q = M.shape[0]
+    lu = sparse.linalg.splu(sparse.csc_matrix(M))
+    out = np.empty(q)
+    for s in range(0, q, block):
+        e = min(s + block, q)
+        rhs = np.zeros((q, e - s))
+        rhs[np.arange(s, e), np.arange(e - s)] = 1.0
+        out[s:e] = lu.solve(rhs)[np.arange(s, e), np.arange(e - s)]
+    return out
+
+
+def _posterior_var(Z_idxs, qs, w, sig2bs, block=1024):
+    """diag((Z' diag(w) Z + D^-1)^-1) for (crossed) random intercepts, stacked as
+    [factor 0 (qs[0]), factor 1, ...]. A factor whose variance is 0 has posterior
+    variance 0 and is left out. With levels A of the largest factor and R of the
+    others, M = [[A, B], [B', C]] with A diagonal, so
+    diag(M^-1)_A = 1/a + rowsums((A^-1 B) S^-1 * (A^-1 B)) and diag(M^-1)_R = diag(S^-1),
+    S = C - B' A^-1 B (dense, |R| x |R|)."""
+    from scipy.linalg import cho_factor, cho_solve
+    sig2bs = np.atleast_1d(np.asarray(sig2bs, dtype=np.float64))
+    qs = [int(q) for q in np.atleast_1d(qs)]
+    starts = np.r_[0, np.cumsum(qs)]
+    out = np.zeros(starts[-1])
+    active = [k for k in range(len(qs)) if sig2bs[k] > 0]
+    if not active:
+        return out
+    Zs = {k: get_dummies(np.asarray(Z_idxs[k]), qs[k]).tocsr().astype(np.float64) for k in active}
+    w = np.asarray(w, dtype=np.float64)
+    W = sparse.diags(w)
+    k0 = max(active, key=lambda k: qs[k])
+    rest = [k for k in active if k != k0]
+    a = np.asarray(Zs[k0].T @ w).reshape(-1) + 1.0 / sig2bs[k0]  # Z_k0 is 0/1 with one 1 per row
+    if not rest:
+        out[starts[k0]:starts[k0 + 1]] = 1.0 / a
+        return out
+    Zr = sparse.hstack([Zs[k] for k in rest]).tocsr()
+    d_r = np.concatenate([np.full(qs[k], sig2bs[k]) for k in rest])
+    qr = Zr.shape[1]
+    if qr > SCHUR_MAX_Q:
+        Z = sparse.hstack([Zs[k0], Zr]).tocsr()
+        diag = _lu_diag_of_inverse(Z.T @ W @ Z + sparse.diags(np.r_[np.full(qs[k0], sig2bs[k0]), d_r] ** -1.0))
+        v0, vr = diag[:qs[k0]], diag[qs[k0]:]
+    else:
+        B = (Zs[k0].T @ W @ Zr).tocsr()
+        G = (sparse.diags(1.0 / a) @ B).tocsr()
+        S = (Zr.T @ W @ Zr).toarray() + np.diag(1.0 / d_r) - (B.T @ G).toarray()
+        S_inv = cho_solve(cho_factor(S, lower=True), np.eye(qr))
+        v0 = 1.0 / a
+        for s in range(0, G.shape[0], block):
+            Gb = G[s:s + block]
+            v0[s:s + block] += np.asarray((Gb @ S_inv) * Gb.toarray()).sum(axis=1)
+        vr = np.diag(S_inv).copy()
+    out[starts[k0]:starts[k0 + 1]] = v0
+    pos = 0
+    for k in rest:
+        out[starts[k]:starts[k + 1]] = vr[pos:pos + qs[k]]
+        pos += qs[k]
+    return out
+
+
+def lmm_posterior_var(Z_idxs, qs, sig2e, sig2bs):
+    """Posterior (conditional) variances of Gaussian random intercepts given y,
+    the variance components and f: the diagonal of (Z'Z / sig2e + D^-1)^-1, what
+    lme4 reports as ``attr(ranef(fit, condVar = TRUE)[[k]], "postVar")``. Returned
+    stacked as [factor 0 (qs[0]), factor 1 (qs[1]), ...]. With crossed factors it
+    inverts a dense matrix over the levels of all factors but the largest; if those
+    exceed SCHUR_MAX_Q it uses sparse LU solves, one per level (slow when the
+    factors are densely crossed)."""
+    n = len(np.asarray(Z_idxs[0]))
+    return _posterior_var(Z_idxs, qs, np.full(n, 1.0 / float(sig2e)), sig2bs)
+
+
+def glmm_posterior_var(Z_idxs, qs, f, sig2bs, b, family='binomial'):
+    """Laplace posterior variances of GLMM random intercepts: the diagonal of
+    (Z' W Z + D^-1)^-1 with W = -d^2 loglik / d eta^2 at the conditional modes b
+    (eta = f + Z b), as lme4's condVar for glmer. Stacked as in
+    ``glmm_conditional_modes``; computed as in ``lmm_posterior_var``."""
+    fam = _family(family)
+    eta = np.asarray(f, dtype=np.float64) + _crossed_design(Z_idxs, qs) @ np.asarray(b, dtype=np.float64)
+    return _posterior_var(Z_idxs, qs, fam['W'](eta), sig2bs)
+
+
+def glmm_marginal_mean(eta, var, family='binomial', n_nodes=30):
+    """Mean of g^-1(eta + u) with u ~ N(0, var) elementwise: the population mean
+    for rows whose random effects are unknown (unseen levels). Poisson (log link):
+    exp(eta + var / 2). Binomial (logit): Gauss-Hermite quadrature with
+    ``n_nodes`` nodes (relative error below 1e-6 for var <= 4). Rows with var = 0
+    get g^-1(eta)."""
+    fam = _family(family)
+    eta = np.asarray(eta, dtype=np.float64)
+    var = np.broadcast_to(np.asarray(var, dtype=np.float64), eta.shape)
+    if family == 'poisson':
+        return np.exp(eta + var / 2)
+    x, w = np.polynomial.hermite.hermgauss(n_nodes)
+    out = fam['mean'](eta)
+    pos = var > 0
+    if pos.any():
+        nodes = eta[pos, None] + np.sqrt(2 * var[pos])[:, None] * x[None, :]
+        out = out.copy()
+        out[pos] = expit(nodes) @ w / np.sqrt(np.pi)
+    return out
 
 
 def glmm_laplace_nll_full(Z_idxs, qs, y, f, sig2bs, family='binomial'):
