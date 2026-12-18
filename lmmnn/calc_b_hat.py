@@ -176,7 +176,8 @@ def lmm_nll_full(Z_idxs, qs, r, sig2e, sig2bs):
     return float(_lmm_nll_full(Z, (Z.T @ Z).tocsr(), r, r @ r, np.asarray(qs), log_s2))
 
 
-def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6, max_sig2=1e4, info=None):
+def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6, max_sig2=1e4, info=None,
+                        pg_tol=1e-4):
     """Re-estimate the residual and (crossed) random-intercept variances after
     training: holding the network output f fixed as an offset, maximise the exact
     full-data Gaussian likelihood (what lme4::lmer(REML = FALSE) does with f as an
@@ -200,11 +201,17 @@ def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6
         res2 = minimize(nll, res.x, method='L-BFGS-B', bounds=bounds, options={'ftol': 1e-14, 'gtol': 1e-9})
         if res2.fun <= res.fun:
             res = res2
-        lo, hi = np.log(min_sig2), np.log(max_sig2)
-        g = np.asarray(res.jac)
-        pg = np.where((res.x <= lo + 1e-8) & (g > 0) | (res.x >= hi - 1e-8) & (g < 0), 0.0, g)
-        success = bool(res2.success) or bool(np.max(np.abs(pg)) < 1e-5 * max(1.0, abs(res.fun)))
-        message = str(res2.message) if res2.success else message + ' (projected gradient %.2g)' % np.max(np.abs(pg))
+        # status of the result that is kept, not of the last run
+        success, message = bool(res.success), str(res.message)
+        if not success:
+            # accept a stationary point: projected gradient of the NLL with respect to the
+            # log-variances below an absolute tolerance (independent of the size of the NLL)
+            lo, hi = np.log(min_sig2), np.log(max_sig2)
+            g = np.asarray(res.jac)
+            pg = np.where((res.x <= lo + 1e-8) & (g > 0) | (res.x >= hi - 1e-8) & (g < 0), 0.0, g)
+            pg_max = float(np.max(np.abs(pg)))
+            success = pg_max < pg_tol
+            message += ' (projected gradient %.2g)' % pg_max
     if info is not None:
         info['refit_success'] = success
         info['refit_message'] = message
