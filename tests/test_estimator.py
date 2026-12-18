@@ -169,9 +169,9 @@ def test_glmm():
 
 @pytest.mark.parametrize("mode, kwargs, msg", [
     ("intercepts", {}, "requires `groups`"),
-    ("slopes", {"groups": np.zeros(10)}, "requires `time`"),
+    ("slopes", {"groups": np.arange(10) % 2}, "requires `time`"),
     ("spatial", {}, "requires `coords`"),
-    ("glmm", {"groups": np.zeros(10)}, "0/1 response"),
+    ("glmm", {"groups": np.arange(10) % 2}, "0/1 response"),
     ("nope", {}, "mode must be one of"),
 ])
 def test_input_validation(mode, kwargs, msg):
