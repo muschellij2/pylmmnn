@@ -92,8 +92,10 @@ class LMMNN(BaseEstimator):
         estimate, e.g. ``['01']`` for intercept-slope. Others are fixed at 0.
     batch_size, epochs, patience, learning_rate, validation_split
         Training settings. Training data are sorted by group so each minibatch
-        holds whole clusters (as in the paper), so the validation split is the
-        last groups in that order. ``patience=None`` disables early stopping.
+        holds whole clusters (as in the paper). The validation rows (a fraction
+        ``validation_split``) are drawn at random within groups, keeping at least
+        one training row per group, so early stopping judges the network on
+        groups it has seen. ``patience=None`` disables early stopping.
     restore_best_weights : bool
         With early stopping, return the weights (network and variance
         components) from the epoch with the best monitored loss rather than
@@ -209,6 +211,21 @@ class LMMNN(BaseEstimator):
             raise ValueError("`coords` must be an (n_samples, n_dims) array")
         return C
 
+    def _validation_mask(self, group):
+        """Boolean mask of validation rows: a fraction validation_split drawn at
+        random within each group of ``group``, never a group's last training row."""
+        n = group.shape[0]
+        val = np.zeros(n, dtype=bool)
+        if not self.validation_split:
+            return val
+        rng = np.random.default_rng(self.random_state)
+        val[rng.permutation(n)[:int(round(n * self.validation_split))]] = True
+        # give back one row to any group left without training rows
+        _, first = np.unique(group, return_index=True)
+        n_train = np.bincount(np.unique(group, return_inverse=True)[1], weights=~val)
+        val[first[n_train == 0]] = False
+        return val
+
     def _dropout_list(self):
         if self.dropout is None:
             return None
@@ -263,6 +280,7 @@ class LMMNN(BaseEstimator):
         X, y, codes = X[order], y[order], codes[order]
         if t is not None:
             t = t[order]
+        val = self._validation_mask(codes[:, 0])
 
         # network
         p = X.shape[1]
@@ -281,33 +299,37 @@ class LMMNN(BaseEstimator):
         model.compile(optimizer=keras.optimizers.Adam(self.learning_rate), jit_compile=False)
         self.fixed_model_ = Model(inputs=X_input, outputs=f_out)
 
-        inputs = [_as_input(X), _as_input(y, np.float32)] + [_as_input(codes[:, k], np.int64) for k in range(codes.shape[1])]
-        if t is not None:
-            inputs.append(_as_input(t, np.float32))
+        def _inputs(rows):
+            out = [_as_input(X[rows]), _as_input(y[rows], np.float32)] + \
+                  [_as_input(codes[rows, k], np.int64) for k in range(codes.shape[1])]
+            if t is not None:
+                out.append(_as_input(t[rows], np.float32))
+            return out
+        inputs = _inputs(~val)
+        validation_data = (_inputs(val),) if val.any() else None
         tracker = _VarianceHistory()
         callbacks = [tracker]
         stopper = None
         if self.patience is not None:
-            monitor = 'val_loss' if self.validation_split else 'loss'
+            monitor = 'val_loss' if validation_data is not None else 'loss'
             stopper = EarlyStopping(monitor=monitor, patience=self.patience,
                                     restore_best_weights=self.restore_best_weights)
             callbacks.append(stopper)
         self.history_ = model.fit(inputs, None, batch_size=self.batch_size, epochs=self.epochs,
-                                  validation_split=self.validation_split, callbacks=callbacks,
+                                  validation_data=validation_data, callbacks=callbacks,
                                   shuffle=False, verbose=self.verbose)
         self.model_ = model
         self.n_epochs_ = len(self.history_.history['loss'])
         self.variance_history_ = tracker.frame()
         self.best_epoch_ = self.n_epochs_
         if stopper is not None and self.restore_best_weights:
-            key = 'val_loss' if self.validation_split else 'loss'
+            key = 'val_loss' if validation_data is not None else 'loss'
             self.best_epoch_ = int(np.nanargmin(self.history_.history[key])) + 1
             if self.best_epoch_ < self.n_epochs_:
                 # Keras restores only when it stopped early; do it ourselves otherwise
                 if getattr(stopper, 'best_weights', None) is not None and stopper.stopped_epoch == 0:
                     model.set_weights(stopper.best_weights)
-        n_val = n - int(np.floor(n * (1.0 - self.validation_split))) if self.validation_split else 0
-        self.validation_index_ = np.sort(order[n - n_val:]) if n_val else np.array([], dtype=int)
+        self.validation_index_ = np.sort(order[val])
 
         # variance components
         sig2e, sig2bs, rhos, _ = model.get_layer('nll').get_vars()

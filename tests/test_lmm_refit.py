@@ -145,12 +145,27 @@ def test_restore_best_weights(data):
     assert off.sigma2_b_minibatch_['group0'] == pytest.approx(off.variance_history_['sigma2_b0'].iloc[-1], rel=1e-6)
 
 
-def test_validation_index_is_the_last_groups(data):
+def test_validation_rows_are_drawn_within_groups(data):
     X, y, g = data
     rng = np.random.default_rng(5)
     perm = rng.permutation(g.size)  # fit on shuffled rows
     est = LMMNN(**dict(FAST, epochs=2, patience=None)).fit(X[perm], y[perm], groups=g[perm])
     vi = est.validation_index_
-    assert vi.size == g.size - int(np.floor(g.size * 0.9))
-    # rows sorted by group: the validation rows are the highest groups
-    assert np.all(g[perm][vi] >= np.sort(g)[-vi.size])
+    gp = g[perm]
+    assert abs(vi.size - round(0.1 * g.size)) <= len(np.unique(g))
+    # validation rows come from many groups, and every group keeps a training row
+    assert len(np.unique(gp[vi])) > 0.5 * min(vi.size, len(np.unique(g)))
+    train = np.setdiff1d(np.arange(g.size), vi)
+    assert set(np.unique(gp[train])) == set(np.unique(g))
+    # reproducible with random_state
+    est2 = LMMNN(**dict(FAST, epochs=2, patience=None)).fit(X[perm], y[perm], groups=g[perm])
+    np.testing.assert_array_equal(vi, est2.validation_index_)
+
+
+def test_validation_keeps_singleton_groups_in_training():
+    rng = np.random.default_rng(6)
+    g = np.r_[np.arange(30), np.repeat(np.arange(30, 40), 10)]  # 30 groups with one row
+    X = rng.normal(size=(g.size, 2))
+    y = X[:, 0] + rng.normal(size=g.size)
+    est = LMMNN(**dict(FAST, epochs=1, patience=None, validation_split=0.5)).fit(X, y, groups=g)
+    assert not np.isin(g[est.validation_index_], np.arange(30)).any()
