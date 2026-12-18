@@ -9,6 +9,20 @@ from tensorflow.keras import Model
 from lmmnn.utils import NNResult, get_cov_mat, get_dummies
 
 
+def _cg_solve(V, r, info=None):
+    """Solve V x = r by conjugate gradients; record the CG flag in ``info``
+    ('blup_cg_info', 0 = converged) and fall back to a sparse direct solve if CG
+    did not converge."""
+    x, flag = sparse.linalg.cg(V, r)
+    if info is not None:
+        info['blup_cg_info'] = int(flag)
+    if flag != 0:
+        x = sparse.linalg.spsolve(sparse.csc_matrix(V), r)
+        if info is not None:
+            info['blup_direct_fallback'] = True
+    return x
+
+
 def get_D_est(qs, sig2bs):
     D_hat = sparse.eye(np.sum(qs))
     D_hat.setdiag(np.repeat(sig2bs, qs))
@@ -38,7 +52,7 @@ def _family(family):
     return GLMM_FAMILIES[family]
 
 
-def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10, family='binomial'):
+def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10, family='binomial', info=None):
     """Newton's method (sparse Hessian, step halving) for the conditional modes;
     d holds each column's prior variance."""
     fam = _family(family)
@@ -49,7 +63,8 @@ def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10, family='binomial')
 
     b = np.zeros(Z.shape[1]) if b0 is None else b0.copy()
     obj = objective(b)
-    for _ in range(max_iter):
+    converged = False
+    for it in range(max_iter):
         eta = f + Z @ b
         grad = Z.T @ (y - fam['mean'](eta)) - d_inv * b
         H = (Z.T @ sparse.diags(fam['W'](eta)) @ Z + sparse.diags(d_inv)).tocsc()
@@ -62,19 +77,25 @@ def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10, family='binomial')
             t /= 2
         b, obj = b + t * step, new_obj
         if np.max(np.abs(t * step)) < tol:
+            converged = True
             break
+    if info is not None:
+        info['modes_converged'] = converged
+        info['modes_iterations'] = it + 1
     return b
 
 
-def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10, family='binomial'):
+def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10, family='binomial', info=None):
     """Conditional modes of crossed GLMM random intercepts (what lme4::ranef
     returns for glmer): maximise sum_i loglik(y_i | eta_i) - sum_k |b_k|^2 / (2 sig2bs[k]),
     eta = f + sum_k Z_k b_k, by Newton's method with sparse Hessians and step
     halving. ``family`` is 'binomial' (logit) or 'poisson' (log). Returns b
-    stacked as [b_0 (qs[0]), b_1 (qs[1]), ...]."""
+    stacked as [b_0 (qs[0]), b_1 (qs[1]), ...]. A dict ``info`` receives
+    'modes_converged' and 'modes_iterations'."""
     y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
     d = np.repeat(np.asarray(sig2bs, dtype=np.float64), qs)
-    return _glmm_modes(_crossed_design(Z_idxs, qs), y, f, d, max_iter=max_iter, tol=tol, family=family)
+    return _glmm_modes(_crossed_design(Z_idxs, qs), y, f, d, max_iter=max_iter, tol=tol, family=family,
+                       info=info)
 
 
 def _glmm_laplace_nll_full(Z, y, f, d, b0=None, family='binomial'):
@@ -98,7 +119,8 @@ def glmm_laplace_nll_full(Z_idxs, qs, y, f, sig2bs, family='binomial'):
     return _glmm_laplace_nll_full(_crossed_design(Z_idxs, qs), y, f, d, family=family)[0]
 
 
-def glmm_refit_variances(Z_idxs, qs, y, f, sig2bs_init, min_sig2=1e-6, max_sig2=1e3, family='binomial'):
+def glmm_refit_variances(Z_idxs, qs, y, f, sig2bs_init, min_sig2=1e-6, max_sig2=1e3, family='binomial',
+                         info=None):
     """Re-estimate (crossed) GLMM random-intercept variances after training:
     holding the network output f fixed as an offset, maximise the full-data
     Laplace likelihood over the variances (what lme4::glmer(nAGQ = 1) does with
@@ -120,6 +142,9 @@ def glmm_refit_variances(Z_idxs, qs, y, f, sig2bs_init, min_sig2=1e-6, max_sig2=
     bounds = [(np.log(min_sig2), np.log(max_sig2))] * len(x0)
     res = minimize(nll, x0, method='Nelder-Mead', bounds=bounds,
                    options={'xatol': 1e-6, 'fatol': 1e-10, 'maxiter': 400 * len(x0), 'maxfev': 800 * len(x0)})
+    if info is not None:
+        info['refit_success'] = bool(res.success)
+        info['refit_message'] = str(res.message)
     return np.exp(res.x), float(res.fun)
 
 
@@ -151,7 +176,7 @@ def lmm_nll_full(Z_idxs, qs, r, sig2e, sig2bs):
     return float(_lmm_nll_full(Z, (Z.T @ Z).tocsr(), r, r @ r, np.asarray(qs), log_s2))
 
 
-def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6, max_sig2=1e4):
+def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6, max_sig2=1e4, info=None):
     """Re-estimate the residual and (crossed) random-intercept variances after
     training: holding the network output f fixed as an offset, maximise the exact
     full-data Gaussian likelihood (what lme4::lmer(REML = FALSE) does with f as an
@@ -168,6 +193,21 @@ def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6
                         min_sig2 * 10, max_sig2 / 10))
     bounds = [(np.log(min_sig2), np.log(max_sig2))] * len(x0)
     res = minimize(nll, x0, method='L-BFGS-B', bounds=bounds, options={'ftol': 1e-14, 'gtol': 1e-9})
+    success, message = bool(res.success), str(res.message)
+    if not success:
+        # an abnormal line search at this tight ftol usually means the optimum was
+        # reached to machine precision: restart once and check the projected gradient
+        res2 = minimize(nll, res.x, method='L-BFGS-B', bounds=bounds, options={'ftol': 1e-14, 'gtol': 1e-9})
+        if res2.fun <= res.fun:
+            res = res2
+        lo, hi = np.log(min_sig2), np.log(max_sig2)
+        g = np.asarray(res.jac)
+        pg = np.where((res.x <= lo + 1e-8) & (g > 0) | (res.x >= hi - 1e-8) & (g < 0), 0.0, g)
+        success = bool(res2.success) or bool(np.max(np.abs(pg)) < 1e-5 * max(1.0, abs(res.fun)))
+        message = str(res2.message) if res2.success else message + ' (projected gradient %.2g)' % np.max(np.abs(pg))
+    if info is not None:
+        info['refit_success'] = success
+        info['refit_message'] = message
     # a variance on its lower bound is an estimate of 0
     s2 = np.exp(res.x)
     s2[1:][res.x[1:] <= np.log(min_sig2) + 1e-6] = 0.0
@@ -175,7 +215,8 @@ def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6
 
 
 def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs_spatial,
-    Z_non_linear, model, ls, mode, rhos, est_cors, dist_matrix, weibull_ests, sample_n_train=10000):
+    Z_non_linear, model, ls, mode, rhos, est_cors, dist_matrix, weibull_ests, sample_n_train=10000,
+    info=None):
     experimental = False
     if mode in ['intercepts', 'spatial_and_categoricals']:
         if Z_non_linear or len(qs) > 1 or mode == 'spatial_and_categoricals':
@@ -226,7 +267,7 @@ def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs
                     if Z_non_linear:
                         V_inv_y = np.linalg.solve(V, y_train.values[samp] - y_pred_tr[samp])
                     else:
-                        V_inv_y = sparse.linalg.cg(V, y_train.values[samp] - y_pred_tr[samp])[0]
+                        V_inv_y = _cg_solve(V, y_train.values[samp] - y_pred_tr[samp], info)
                 b_hat = D @ gZ_train.T @ V_inv_y
             else:
                 if mode == 'spatial_and_categoricals':
@@ -250,7 +291,7 @@ def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs
         if not experimental:
             D = sparse.kron(cov_mat, sparse.eye(q))
             V = gZ_train @ D @ gZ_train.T + sparse.eye(gZ_train.shape[0]) * sig2e
-            V_inv_y = sparse.linalg.cg(V, y_train.values - y_pred_tr)[0]
+            V_inv_y = _cg_solve(V, y_train.values - y_pred_tr, info)
             b_hat = D @ gZ_train.T @ V_inv_y
         else:
             D = sparse.kron(cov_mat, np.eye(q))

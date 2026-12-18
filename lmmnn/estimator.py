@@ -148,6 +148,14 @@ class LMMNN(BaseEstimator):
     variance_history_ : DataFrame of the SGD variance components at the end of
         each epoch (to see whether they had levelled off)
     best_epoch_ : epoch whose weights were kept (``n_epochs_`` if not restored)
+    converged_ : dict
+        Solver status after fitting: ``'refit'`` (the full-data variance refit
+        reported success), ``'random_effects'`` (conditional modes converged;
+        the BLUP solve succeeded, with a direct solve if conjugate gradients
+        failed) and ``'laplace_loss'`` ('glmm': the minibatch Laplace modes had
+        converged at the fitted parameters). Only the entries that apply are
+        present; ``solver_info_`` holds the details. A warning is raised for
+        any failure.
     laplace_max_step_ : float ('glmm' mode)
         Largest change in the Laplace mode over the last Newton step of the
         minibatch loss, re-evaluated at the fitted f and variances; a warning
@@ -416,14 +424,15 @@ class LMMNN(BaseEstimator):
         self.variance_gap_ = {}
         z_list = [codes[:, k] for k in range(codes.shape[1])]
         refit = None
+        info = {}
         if self.mode == 'intercepts':
-            s2e_r, s2b_r, _ = lmm_refit_variances(z_list, qs, y, f_tr, sig2e, sig2bs)
+            s2e_r, s2b_r, _ = lmm_refit_variances(z_list, qs, y, f_tr, sig2e, sig2bs, info=info)
             refit = dict(residual=s2e_r, **dict(zip(self.group_names_, s2b_r.tolist())))
             if self.refit_variances:
                 sig2e, sig2bs = s2e_r, s2b_r
                 self.sigma2_e_ = float(s2e_r)
         elif self.mode == 'glmm':
-            s2b_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs, family=self.family)
+            s2b_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info)
             refit = dict(zip(self.group_names_, s2b_r.tolist()))
             if self.refit_variances:
                 sig2bs = s2b_r
@@ -447,7 +456,7 @@ class LMMNN(BaseEstimator):
         if self.mode == 'spatial':
             self._fit_spatial_blup(codes[:, 0], y - f_tr, dist_matrix, sig2bs)
         elif self.mode == 'glmm':
-            b_hat = glmm_conditional_modes(z_list, qs, y, f_tr, sig2bs, family=self.family)
+            b_hat = glmm_conditional_modes(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info)
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
         else:
             X_df = pd.DataFrame({'z%d' % k: codes[:, k] for k in range(codes.shape[1])})
@@ -455,9 +464,35 @@ class LMMNN(BaseEstimator):
                 X_df['t'] = t
             b_hat = calc_b_hat(X_df, pd.Series(y), f_tr, qs, None, sig2e, sig2bs, [], False, None,
                                None, self.mode, np.atleast_1d(rhos) if est_cors else [], est_cors, None, [],
-                               self.max_n_blup)
+                               self.max_n_blup, info=info)
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
+        self._record_convergence(info)
         return self
+
+    def _record_convergence(self, info):
+        """Collect solver status into ``converged_`` (and ``solver_info_``); warn on failure."""
+        self.solver_info_ = dict(info)
+        conv = {}
+        if hasattr(self, 'laplace_max_step_'):
+            conv['laplace_loss'] = bool(self.laplace_max_step_ <= 1e-6)
+        if 'refit_success' in info:
+            conv['refit'] = info['refit_success']
+        if 'modes_converged' in info:
+            conv['random_effects'] = info['modes_converged']
+        if 'blup_cg_info' in info:
+            # a CG failure is followed by an exact sparse solve, so the BLUP is still right
+            conv['random_effects'] = True
+        self.converged_ = conv
+        if info.get('refit_success') is False:
+            warnings.warn("The full-data variance refit did not report convergence (%s); the "
+                          "variance estimates may be inaccurate." % info.get('refit_message'),
+                          RuntimeWarning, stacklevel=3)
+        if info.get('modes_converged') is False:
+            warnings.warn("The conditional modes of the random effects did not converge in %d "
+                          "Newton steps." % info.get('modes_iterations', 0), RuntimeWarning, stacklevel=3)
+        if info.get('blup_direct_fallback'):
+            warnings.warn("Conjugate gradients did not converge for the BLUP (flag %d); used a "
+                          "sparse direct solve instead." % info['blup_cg_info'], RuntimeWarning, stacklevel=3)
 
     def _fit_spatial_blup(self, loc_idx, resid, dist_matrix, sig2bs):
         n = resid.shape[0]
