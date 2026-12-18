@@ -148,6 +148,10 @@ class LMMNN(BaseEstimator):
     variance_history_ : DataFrame of the SGD variance components at the end of
         each epoch (to see whether they had levelled off)
     best_epoch_ : epoch whose weights were kept (``n_epochs_`` if not restored)
+    laplace_max_step_ : float ('glmm' mode)
+        Largest change in the Laplace mode over the last Newton step of the
+        minibatch loss, re-evaluated at the fitted f and variances; a warning
+        is raised above 1e-6.
     validation_index_ : row indices (into the ``X`` passed to ``fit``) of the
         validation rows; empty when ``validation_split`` is 0
     rho_ : dict of estimated correlations ('slopes' mode)
@@ -247,6 +251,27 @@ class LMMNN(BaseEstimator):
         n_train = np.bincount(np.unique(group, return_inverse=True)[1], weights=~val)
         val[first[n_train == 0]] = False
         return val
+
+    def _check_laplace_convergence(self, layer, f, y, codes, sig2bs, tol=1e-6):
+        """Re-evaluate the minibatch Laplace loss at the trained f and variances and
+        record the largest last Newton step over batches (``laplace_max_step_``).
+        Warns if a batch's mode had not converged within the loss's Newton steps."""
+        from lmmnn.layers import glmm_laplace_nll
+        steps = []
+        bs = max(int(self.batch_size), 1)
+        for s0 in range(0, len(y), bs):
+            sl = slice(s0, s0 + bs)
+            _, step = glmm_laplace_nll(y[sl], f[sl], [codes[sl, k] for k in range(codes.shape[1])],
+                                       np.asarray(sig2bs, np.float64), n_iter=layer.laplace_iters,
+                                       family=self.family, return_step=True)
+            steps.append(float(step))
+        self.laplace_max_step_ = max(steps) if steps else 0.0
+        if self.laplace_max_step_ > tol:
+            warnings.warn(
+                "The Laplace mode of the training loss had not converged within %d Newton steps "
+                "for some minibatches at the fitted parameters (largest last step %.3g). The "
+                "variance refit and random effects use separate, checked full-data solvers."
+                % (layer.laplace_iters, self.laplace_max_step_), RuntimeWarning, stacklevel=3)
 
     def _dropout_list(self):
         if self.dropout is None:
@@ -371,6 +396,8 @@ class LMMNN(BaseEstimator):
 
         # full-data variance refit with f fixed, then the BLUP of the random effects
         f_tr = self._f(X)
+        if self.mode == 'glmm':
+            self._check_laplace_convergence(model.get_layer('nll'), f_tr, y, codes, sig2bs)
         self.sigma2_e_minibatch_ = self.sigma2_e_
         self.sigma2_b_minibatch_ = dict(self.sigma2_b_)
         self.variance_gap_ = {}

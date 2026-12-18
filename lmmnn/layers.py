@@ -108,7 +108,8 @@ GLMM_FAMILIES = {
 }
 
 
-def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.float32, family='binomial'):
+def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.float32, family='binomial',
+                     return_step=False):
     """Laplace approximation to the negative log-likelihood of a GLMM (family
     'binomial' with logit link, or 'poisson' with log link) with one or more
     (possibly crossed) random intercepts, for one minibatch.
@@ -121,6 +122,12 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
     the dependence of the mode on f and the variance components. This is the
     quantity lme4::glmer(nAGQ = 1) evaluates (its deviance / 2). Computed in
     float64 and returned as ``out_dtype``.
+
+    a = Sigma alpha is recomputed after every update of alpha, so the quadratic
+    term alpha'a = a' Sigma^-1 a and the log-determinant (refactorised at the
+    final a) always refer to the same iterate. With ``return_step=True`` also
+    returns max |change in a| over the last Newton step: about 0 when the mode
+    has converged (the estimator checks this after training).
     """
     dtype = tf.float64
     y = tf.reshape(tf.cast(y_true, dtype), [-1])
@@ -144,6 +151,7 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
 
     a = tf.zeros([n], dtype)
     alpha = tf.zeros([n], dtype)
+    step = tf.constant(np.inf, dtype)
     damp = family != 'binomial'
     for _ in range(n_iter):
         p, W, sW, L = factor(a)
@@ -159,12 +167,16 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
             alpha = alpha + t * (alpha_new - alpha)
         else:
             alpha = alpha_new
+        a_prev = a
         a = tf.linalg.matvec(Sigma, alpha)
+        step = tf.reduce_max(tf.abs(a - a_prev))
     _, _, _, L = factor(a)
     eta = f + a
     nll = (0.5 * tf.reduce_sum(alpha * a)
            - tf.reduce_sum(fam['loglik'](y, eta))
            + tf.reduce_sum(tf.math.log(tf.linalg.diag_part(L))))
+    if return_step:
+        return tf.cast(nll, out_dtype), step
     return tf.cast(nll, out_dtype)
 
 
