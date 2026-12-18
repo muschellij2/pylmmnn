@@ -14,8 +14,8 @@ import warnings
 from lmmnn.calc_b_hat import (GLMM_FAMILIES, calc_b_hat, glmm_conditional_modes, glmm_marginal_mean,
                               glmm_posterior_var, glmm_refit_variances, lmm_posterior_var,
                               lmm_refit_variances)
-from lmmnn.inference import (LOGISTIC_VARIANCE, glmm_variance_cov, icc_table, lmm_variance_cov,
-                              variance_table)
+from lmmnn.inference import (LOGISTIC_VARIANCE, PROBIT_VARIANCE, glmm_variance_cov, icc_table,
+                              lmm_variance_cov, variance_table)
 from lmmnn.layers import NLL
 from lmmnn.nn import _as_input, add_layers_functional
 from lmmnn.utils import get_dummies
@@ -82,9 +82,13 @@ class LMMNN(BaseEstimator):
           5-point Gauss-Hermite rule, still used by the original ``reg_nn_*``
           functions for one random intercept, snaps the random effects to its
           grid once clusters have more than a few dozen rows.
-    family : {'binomial', 'poisson'}
+    family : {'binomial', 'binomial_probit', 'poisson'}
         ``'glmm'`` mode only: ``'binomial'`` for a 0/1 response (logit link),
-        ``'poisson'`` for counts (log link). Ignored in other modes.
+        ``'binomial_probit'`` for a 0/1 response with the probit link,
+        ``'poisson'`` for counts (log link). Ignored in other modes. For the
+        probit link the Laplace approximation uses the observed information, as
+        glmmTMB does (lme4 uses the expected information, so its Laplace
+        likelihood differs slightly).
     hidden_units : sequence of int
         Sizes of the hidden layers of ``f``.
     dropout : float or sequence of float or None
@@ -333,10 +337,10 @@ class LMMNN(BaseEstimator):
         if self.mode == 'glmm':
             if self.family not in GLMM_FAMILIES:
                 raise ValueError("family must be one of %s" % (tuple(GLMM_FAMILIES),))
-            if self.family == 'binomial' and not np.isin(y, [0, 1]).all():
-                raise ValueError("mode='glmm' with family='binomial' needs a 0/1 response")
+            if self.family in ('binomial', 'binomial_probit') and not np.isin(y, [0, 1]).all():
+                raise ValueError("mode='glmm' with family=%r needs a 0/1 response" % self.family)
             if self.family == 'poisson' and (np.any(y < 0) or np.any(y != np.round(y))):
-                raise ValueError("family='poisson' needs non-negative integer counts")
+                raise ValueError("family=%r needs non-negative integer counts" % self.family)
         est_cors = list(self.estimate_cors) if self.mode == 'slopes' else []
 
         dist_matrix = None
@@ -531,7 +535,8 @@ class LMMNN(BaseEstimator):
         accounts for it). A variance estimated as 0 (at its bound) has no
         interval (NaN). The ICC of factor k is ``s2b_k / (sum_j s2b_j + s2e)``;
         for 'binomial' it is on the latent (logit) scale with residual variance
-        pi^2 / 3; for 'poisson' no ICC is reported, because the response-scale
+        pi^2 / 3; for 'binomial_probit' on the latent (probit) scale with residual
+        variance 1; for 'poisson' no ICC is reported, because the response-scale
         ICC depends on the mean.
 
         Returns a DataFrame indexed by name ('residual', each grouping factor,
@@ -548,6 +553,8 @@ class LMMNN(BaseEstimator):
             rows += icc_table(self.group_names_, theta, cov, None, level)
         elif self.family == 'binomial':
             rows += icc_table(self.group_names_, theta, cov, LOGISTIC_VARIANCE, level)
+        elif self.family == 'binomial_probit':
+            rows += icc_table(self.group_names_, theta, cov, PROBIT_VARIANCE, level)
         out = pd.DataFrame(rows, columns=['name', 'estimate', 'std_error', 'lower', 'upper']).set_index('name')
         out.index.name = None
         return out
@@ -690,7 +697,8 @@ class LMMNN(BaseEstimator):
     def predict(self, X, groups=None, time=None, coords=None, include_random_effects=True,
                 new_groups='marginal', return_std=False):
         """Predict f(X) + Z b_hat; for 'glmm', on the response scale (the
-        probability that y = 1 for 'binomial', the mean count for 'poisson').
+        probability that y = 1 for 'binomial' / 'binomial_probit', the mean count
+        for 'poisson').
 
         new_groups : {'marginal', 'zero'}
             'glmm' mode only, for rows with a level not seen in training (its
@@ -698,7 +706,8 @@ class LMMNN(BaseEstimator):
             (default) returns the mean over the unseen factors' effects, the
             population mean for a new group: ``exp(eta + sum s2b_k / 2)`` for
             'poisson' and E[logistic(eta + u)], u ~ N(0, sum s2b_k), by 30-point
-            Gauss-Hermite quadrature for 'binomial'. eta = f(X) plus the effects of
+            Gauss-Hermite quadrature for 'binomial', and Phi(eta / sqrt(1 + sum s2b_k))
+            for 'binomial_probit'. eta = f(X) plus the effects of
             the row's seen levels, so a row with one crossed level seen and one
             unseen integrates over the unseen factor only. ``'zero'`` sets unseen
             effects to 0 and returns g^-1(eta), the response of a typical (median)

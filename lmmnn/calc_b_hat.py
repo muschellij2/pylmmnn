@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from scipy.special import expit, gammaln
+from scipy.special import expit, gammaln, log_ndtr, ndtr
 import scipy.sparse.linalg  # noqa: F401  (sparse.linalg)
 
 from tensorflow.keras import Model
@@ -36,6 +36,20 @@ def _sigmoid(eta):
     return 1.0 / (1.0 + np.exp(-eta))
 
 
+def _probit_parts(y, eta):
+    """s = 2y - 1, lambda = phi(s eta) / Phi(s eta) (inverse Mills ratio), log Phi(s eta)."""
+    s = 2 * y - 1
+    se = s * eta
+    log_cdf = log_ndtr(se)
+    lam = np.exp(-0.5 * se ** 2 - 0.5 * np.log(2 * np.pi) - log_cdf)
+    return s, se, lam, log_cdf
+
+
+def _probit_W(y, eta, disp):
+    _, se, lam, _ = _probit_parts(y, eta)
+    return lam * (lam + se)
+
+
 # GLMM families: log-likelihood loglik(y, eta, disp) including constants (as lme4 /
 # glmmTMB report it), grad = d loglik / d eta, the observed information
 # W(y, eta, disp) = -d^2 loglik / d eta^2 (exact Laplace; equal to the expected
@@ -50,6 +64,9 @@ GLMM_FAMILIES = {
     'poisson': dict(loglik=lambda y, eta, disp: y * eta - np.exp(eta) - gammaln(y + 1),
                     grad=lambda y, eta, disp: y - np.exp(eta),
                     mean=np.exp, W=lambda y, eta, disp: np.exp(eta), n_disp=0),
+    'binomial_probit': dict(loglik=lambda y, eta, disp: _probit_parts(y, eta)[3],
+                            grad=lambda y, eta, disp: (lambda p: p[0] * p[2])(_probit_parts(y, eta)),
+                            mean=ndtr, W=_probit_W, n_disp=0),
 }
 
 
@@ -224,7 +241,7 @@ def glmm_posterior_var(Z_idxs, qs, y, f, sig2bs, b, family='binomial', theta=Non
 def glmm_marginal_mean(eta, var, family='binomial', n_nodes=30):
     """Mean of g^-1(eta + u) with u ~ N(0, var) elementwise: the population mean
     for rows whose random effects are unknown (unseen levels). Poisson (log link):
-    exp(eta + var / 2). Binomial (logit): Gauss-Hermite quadrature with
+    exp(eta + var / 2). Probit: Phi(eta / sqrt(1 + var)). Binomial (logit): Gauss-Hermite quadrature with
     ``n_nodes`` nodes (relative error below 1e-6 for var <= 4). Rows with var = 0
     get g^-1(eta)."""
     fam = _family(family)
@@ -232,6 +249,8 @@ def glmm_marginal_mean(eta, var, family='binomial', n_nodes=30):
     var = np.broadcast_to(np.asarray(var, dtype=np.float64), eta.shape)
     if family == 'poisson':
         return np.exp(eta + var / 2)
+    if family == 'binomial_probit':
+        return ndtr(eta / np.sqrt(1 + var))
     x, w = np.polynomial.hermite.hermgauss(n_nodes)
     out = fam['mean'](eta)
     pos = var > 0

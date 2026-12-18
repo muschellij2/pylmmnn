@@ -19,6 +19,8 @@ from lmmnn.calc_b_hat import _crossed_design, _family, _glmm_laplace_nll_full, _
 
 # latent-scale residual variance of the logistic distribution (binomial, logit link)
 LOGISTIC_VARIANCE = np.pi ** 2 / 3
+# latent-scale residual variance of the standard normal distribution (binomial, probit link)
+PROBIT_VARIANCE = 1.0
 
 
 def numeric_hessian(fun, x, h):

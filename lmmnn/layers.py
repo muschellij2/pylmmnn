@@ -98,6 +98,41 @@ def _binomial_W(eta):
     return p * (1 - p)
 
 
+_LOG_SQRT_2PI = 0.5 * np.log(2 * np.pi)
+_LOG_NDTR_CUT = -20.0
+
+
+def _log_ndtr(x):
+    """log Phi(x); TensorFlow has no log_ndtr. log(erfc(-x / sqrt 2) / 2) for
+    -20 <= x <= 0, log1p(-erfc(x / sqrt 2) / 2) for x > 0, and the asymptotic series
+    of Mills' ratio below -20, where erfc loses relative accuracy. Each branch gets
+    inputs clipped to its own range so that tf.where has finite gradients."""
+    xn = tf.clip_by_value(x, _LOG_NDTR_CUT, 0.0)
+    xp = tf.maximum(x, 0.0)
+    xa = tf.minimum(x, _LOG_NDTR_CUT)
+    neg = tf.math.log(0.5 * tf.math.erfc(-xn / np.sqrt(2.0)))
+    pos = tf.math.log1p(-0.5 * tf.math.erfc(xp / np.sqrt(2.0)))
+    r = 1.0 / xa ** 2
+    series = 1 - r * (1 - 3 * r * (1 - 5 * r * (1 - 7 * r * (1 - 9 * r * (1 - 11 * r)))))
+    asym = -0.5 * xa ** 2 - tf.math.log(-xa) - _LOG_SQRT_2PI + tf.math.log(series)
+    return tf.where(x < _LOG_NDTR_CUT, asym, tf.where(x > 0, pos, neg))
+
+
+def _probit_parts(y, eta):
+    """s = 2y - 1, lambda = phi(s eta) / Phi(s eta) (inverse Mills ratio), log Phi(s eta)."""
+    s = 2 * y - 1
+    se = s * eta
+    log_cdf = _log_ndtr(se)
+    lam = tf.exp(-0.5 * se ** 2 - _LOG_SQRT_2PI - log_cdf)
+    return s, se, lam, log_cdf
+
+
+def _probit_W(y, eta, disp):
+    # observed information -d^2 loglik / d eta^2 = lambda (lambda + s eta) > 0 (Phi is log-concave)
+    _, se, lam, _ = _probit_parts(y, eta)
+    return lam * (lam + se)
+
+
 # GLMM families: loglik(y, eta, disp) including constants (as lme4 / glmmTMB report
 # it), its derivative grad(y, eta, disp) = d loglik / d eta, the observed information
 # W(y, eta, disp) = -d^2 loglik / d eta^2 (the exact Laplace approximation; for the
@@ -115,14 +150,19 @@ GLMM_FAMILIES = {
                     W=lambda y, eta, disp: tf.exp(eta),
                     loglik=lambda y, eta, disp: y * eta - tf.exp(eta) - tf.math.lgamma(y + 1),
                     n_disp=0, damp=True),
+    'binomial_probit': dict(mean=lambda eta: 0.5 * tf.math.erfc(-eta / np.sqrt(2.0)),
+                            grad=lambda y, eta, disp: (lambda p: p[0] * p[2])(_probit_parts(y, eta)),
+                            W=_probit_W,
+                            loglik=lambda y, eta, disp: _probit_parts(y, eta)[3],
+                            n_disp=0, damp=False),
 }
 
 def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.float32, family='binomial',
                      return_step=False, disp=None):
     """Laplace approximation to the negative log-likelihood of a GLMM (family
-    'binomial' with logit link or 'poisson' with log link; ``disp`` is the
-    dispersion parameter of families that have one) with one or more (possibly
-    crossed) random intercepts, for one minibatch.
+    'binomial' with logit link, 'binomial_probit' or 'poisson' with log link;
+    ``disp`` is the dispersion parameter of families that have one) with one or
+    more (possibly crossed) random intercepts, for one minibatch.
 
     eta = y_pred + sum_k Z_k b_k, b_k ~ N(0, sig2bs[k] I). The random part
     a = Z b ~ N(0, Sigma), Sigma = sum_k sig2bs[k] Z_k Z_k', is integrated out
@@ -130,9 +170,10 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
     (Rasmussen & Williams 2006, Algorithm 3.1), so neither D^-1 nor a per-level
     design is needed. The Newton iterations are unrolled, so gradients include
     the dependence of the mode on f and the variance components. This is the
-    quantity lme4::glmer(nAGQ = 1) evaluates (its deviance / 2). W is the
-    observed information (equal to the expected information for canonical
-    links). Computed in float64 and returned as ``out_dtype``.
+    quantity lme4::glmer(nAGQ = 1) evaluates (its deviance / 2) for the canonical
+    links; for the probit link W is the observed information, so this is the
+    exact Laplace approximation that glmmTMB computes (lme4 uses the expected
+    information there). Computed in float64 and returned as ``out_dtype``.
 
     a = Sigma alpha is recomputed after every update of alpha, so the quadratic
     term alpha'a = a' Sigma^-1 a and the log-determinant (refactorised at the
@@ -351,7 +392,7 @@ class NLL(Layer):
         """GLMM random-intercept NLL. Logistic with one random intercept:
         Gauss-Hermite quadrature per cluster in the minibatch (as in the paper),
         in log space with segment sums, unless glmm_method='laplace'. Several
-        crossed random intercepts, or the Poisson family: Laplace approximation."""
+        crossed random intercepts, or any other family: Laplace approximation."""
         if len(Z_idxs) > 1 or self.family != 'binomial' or self.glmm_method == 'laplace':
             return glmm_laplace_nll(y_true, y_pred, Z_idxs, self.sig2bs, self.laplace_iters,
                                     family=self.family)
