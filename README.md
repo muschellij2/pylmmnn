@@ -42,15 +42,19 @@ glmer), with one or several crossed grouping variables, and the random effects a
 original `reg_nn_*` functions still use, is not adaptive: once a cluster has more than a few dozen rows the
 posterior of its random effect is narrower than the grid, and the predicted effects snap to grid points.
 
-Because the loss is evaluated per minibatch, the variance estimates learnt during training are noisy, and they
-can be biased downward when a level has few observations in any one batch. So by default
+Because the loss is evaluated per minibatch, the variance estimates learnt during training are noisy and
+biased, in a direction that depends on the data and the batching (summed batch losses are not the full-data
+likelihood when a group spans batches or factors are crossed). So by default
 (`refit_variances=True`) the variances are re-estimated after training on the full training data with f(X) held
 fixed, by maximising the Laplace likelihood (what glmer does with f(X) as an offset), and the random effects are
 then predicted with them. In a simulation with true variances 0.76 and 2.15 (glmer with the true f: 0.83, 2.09),
 the minibatch estimates (trained to convergence) were 0.64 and 1.22 and the refit gave 0.83 and 2.08; test AUC
-was 0.82 either way, versus 0.66 when only one random effect was modelled. That is one simulation: in replicated
-runs elsewhere a downward bias was not always detectable, but the minibatch estimates were consistently far noisier
-than the refit.
+was 0.82 either way, versus 0.66 when only one random effect was modelled. That is one simulation. In 100 replicated
+simulations per scenario (nonlinear f, `simulations/pr_validation`), the minibatch random-intercept variances were
+biased *upward* for Gaussian (+0.15 to +0.28) and Poisson (+0.17 to +0.52) responses and slightly downward for
+binomial (-0.03 to -0.04). The refit was within 0.04 on average of the refit with the true f (equivalent to
+lmer/glmer) in every scenario when the final network was kept; restoring a network from a very early epoch
+made it worse while the validation rows were whole held-out groups.
 
 The same refit is the default for Gaussian random intercepts: after training, the residual and random-intercept
 variances are re-estimated by maximum likelihood on the full training data with f(X) held fixed
@@ -62,6 +66,11 @@ keeping a network that has overfit for `patience` more epochs. The SGD estimates
 `sigma2_e_minibatch_` and `sigma2_b_minibatch_`, their trajectory per epoch in `variance_history_`, and their
 relative distance from the refit in `variance_gap_`; with `refit_variances=False` a warning is raised when that
 distance exceeds `variance_tol` (20%).
+
+**Slopes and spatial modes have no full-data refit yet**: their variances, correlations (`rho_`) and kernel
+parameters are the minibatch (SGD) estimates, with the biases above, and `sigma2_b_minibatch_` equals
+`sigma2_b_`. Both models are Gaussian with f(X) fixed, so the same exact refit is possible (random slopes:
+block-diagonal Woodbury per group; spatial: the dense location kernel, feasible up to a few thousand locations).
 
 `LMMNN` wraps the `NLL` Keras layer (`from lmmnn import NLL`), which can also be used directly in custom
 architectures. The research functions used for the papers (`lmmnn.nn.reg_nn_lmm`, also covering the
