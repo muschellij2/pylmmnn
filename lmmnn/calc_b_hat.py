@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from scipy.special import expit, gammaln
+from scipy.special import betaln, expit, gammaln, log_ndtr, ndtr
 import scipy.sparse.linalg  # noqa: F401  (sparse.linalg)
 
 from tensorflow.keras import Model
@@ -36,13 +36,62 @@ def _sigmoid(eta):
     return 1.0 / (1.0 + np.exp(-eta))
 
 
-# GLMM families with their canonical link: log-likelihood (including constants,
-# as lme4 reports it), mean and W = -d^2 loglik / d eta^2
+def _probit_parts(y, eta):
+    """s = 2y - 1, lambda = phi(s eta) / Phi(s eta) (inverse Mills ratio), log Phi(s eta)."""
+    s = 2 * y - 1
+    se = s * eta
+    log_cdf = log_ndtr(se)
+    lam = np.exp(-0.5 * se ** 2 - 0.5 * np.log(2 * np.pi) - log_cdf)
+    return s, se, lam, log_cdf
+
+
+def _probit_W(y, eta, disp):
+    _, se, lam, _ = _probit_parts(y, eta)
+    return lam * (lam + se)
+
+
+def _lgamma_ratio(y, theta):
+    """log Gamma(y + theta) - log Gamma(theta), accurate for large theta (y >= 0)."""
+    y = np.asarray(y, dtype=np.float64)
+    pos = y > 0
+    yp = np.where(pos, y, 1.0)
+    return np.where(pos, gammaln(yp) - betaln(yp, theta), 0.0)
+
+
+def _negbin_loglik(y, eta, theta):
+    log_theta = np.log(theta)
+    sp = np.logaddexp(0, eta - log_theta)  # log((theta + mu) / theta)
+    return _lgamma_ratio(y, theta) - gammaln(y + 1) - (theta + y) * sp + y * (eta - log_theta)
+
+
+def _negbin_grad(y, eta, theta):
+    r = _sigmoid(eta - np.log(theta))  # mu / (theta + mu)
+    return y - (y + theta) * r
+
+
+def _negbin_W(y, eta, theta):
+    r = _sigmoid(eta - np.log(theta))
+    return (y + theta) * r * (1 - r)
+
+
+# GLMM families: log-likelihood loglik(y, eta, disp) including constants (as lme4 /
+# glmmTMB report it), grad = d loglik / d eta, the observed information
+# W(y, eta, disp) = -d^2 loglik / d eta^2 (exact Laplace; equal to the expected
+# information for the canonical links), the inverse link mean(eta) and the number
+# of dispersion parameters n_disp (disp is ignored when 0). Mirrors
+# lmmnn.layers.GLMM_FAMILIES.
 GLMM_FAMILIES = {
-    'binomial': dict(loglik=lambda y, eta: y * eta - np.logaddexp(0, eta),
-                     mean=_sigmoid, W=lambda eta: _sigmoid(eta) * (1 - _sigmoid(eta))),
-    'poisson': dict(loglik=lambda y, eta: y * eta - np.exp(eta) - gammaln(y + 1),
-                    mean=np.exp, W=np.exp),
+    'binomial': dict(loglik=lambda y, eta, disp: y * eta - np.logaddexp(0, eta),
+                     grad=lambda y, eta, disp: y - _sigmoid(eta),
+                     mean=_sigmoid, W=lambda y, eta, disp: _sigmoid(eta) * (1 - _sigmoid(eta)),
+                     n_disp=0),
+    'poisson': dict(loglik=lambda y, eta, disp: y * eta - np.exp(eta) - gammaln(y + 1),
+                    grad=lambda y, eta, disp: y - np.exp(eta),
+                    mean=np.exp, W=lambda y, eta, disp: np.exp(eta), n_disp=0),
+    'binomial_probit': dict(loglik=lambda y, eta, disp: _probit_parts(y, eta)[3],
+                            grad=lambda y, eta, disp: (lambda p: p[0] * p[2])(_probit_parts(y, eta)),
+                            mean=ndtr, W=_probit_W, n_disp=0),
+    'negbin': dict(loglik=_negbin_loglik, grad=_negbin_grad, mean=np.exp, W=_negbin_W, n_disp=1),
 }
 
 
@@ -52,22 +101,28 @@ def _family(family):
     return GLMM_FAMILIES[family]
 
 
-def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10, family='binomial', info=None):
+def _check_disp(family, disp):
+    if _family(family)['n_disp'] and disp is None:
+        raise ValueError("family %r needs the dispersion parameter theta" % family)
+
+
+def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10, family='binomial', info=None, disp=None):
     """Newton's method (sparse Hessian, step halving) for the conditional modes;
-    d holds each column's prior variance."""
+    d holds each column's prior variance; disp is the dispersion (negbin theta)."""
     fam = _family(family)
+    _check_disp(family, disp)
     d_inv = 1.0 / d
 
     def objective(b):
-        return np.sum(fam['loglik'](y, f + Z @ b)) - 0.5 * np.sum(d_inv * b ** 2)
+        return np.sum(fam['loglik'](y, f + Z @ b, disp)) - 0.5 * np.sum(d_inv * b ** 2)
 
     b = np.zeros(Z.shape[1]) if b0 is None else b0.copy()
     obj = objective(b)
     converged = False
     for it in range(max_iter):
         eta = f + Z @ b
-        grad = Z.T @ (y - fam['mean'](eta)) - d_inv * b
-        H = (Z.T @ sparse.diags(fam['W'](eta)) @ Z + sparse.diags(d_inv)).tocsc()
+        grad = Z.T @ fam['grad'](y, eta, disp) - d_inv * b
+        H = (Z.T @ sparse.diags(fam['W'](y, eta, disp)) @ Z + sparse.diags(d_inv)).tocsc()
         step = sparse.linalg.spsolve(H, grad)
         t = 1.0
         while t > 1e-8:
@@ -85,29 +140,32 @@ def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10, family='binomial',
     return b
 
 
-def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10, family='binomial', info=None):
+def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10, family='binomial', info=None,
+                           theta=None):
     """Conditional modes of crossed GLMM random intercepts (what lme4::ranef
     returns for glmer): maximise sum_i loglik(y_i | eta_i) - sum_k |b_k|^2 / (2 sig2bs[k]),
     eta = f + sum_k Z_k b_k, by Newton's method with sparse Hessians and step
-    halving. ``family`` is 'binomial' (logit) or 'poisson' (log). Returns b
+    halving. ``family`` is 'binomial' (logit), 'binomial_probit', 'poisson' (log)
+    or 'negbin' (NB2, log link; needs the dispersion ``theta``). Returns b
     stacked as [b_0 (qs[0]), b_1 (qs[1]), ...]. A dict ``info`` receives
     'modes_converged' and 'modes_iterations'."""
     y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
     d = np.repeat(np.asarray(sig2bs, dtype=np.float64), qs)
     return _glmm_modes(_crossed_design(Z_idxs, qs), y, f, d, max_iter=max_iter, tol=tol, family=family,
-                       info=info)
+                       info=info, disp=theta)
 
 
-def _glmm_laplace_nll_full(Z, y, f, d, b0=None, family='binomial'):
+def _glmm_laplace_nll_full(Z, y, f, d, b0=None, family='binomial', disp=None):
     """Full-data Laplace NLL of the GLMM with f as offset, and the modes:
-    -l(b) + b' D^-1 b / 2 + log|I + D^1/2 Z' W Z D^1/2| / 2 (lme4's deviance / 2)."""
+    -l(b) + b' D^-1 b / 2 + log|I + D^1/2 Z' W Z D^1/2| / 2 (lme4's deviance / 2 for
+    the canonical links; with the observed information W, as glmmTMB, for the others)."""
     fam = _family(family)
-    b = _glmm_modes(Z, y, f, d, b0, family=family)
+    b = _glmm_modes(Z, y, f, d, b0, family=family, disp=disp)
     eta = f + Z @ b
     sD = sparse.diags(np.sqrt(d))
-    M = (sparse.identity(Z.shape[1]) + sD @ Z.T @ sparse.diags(fam['W'](eta)) @ Z @ sD).tocsc()
+    M = (sparse.identity(Z.shape[1]) + sD @ Z.T @ sparse.diags(fam['W'](y, eta, disp)) @ Z @ sD).tocsc()
     logdet = np.sum(np.log(np.abs(sparse.linalg.splu(M).U.diagonal())))  # M is SPD
-    nll = -np.sum(fam['loglik'](y, eta)) + 0.5 * np.sum(b ** 2 / d) + 0.5 * logdet
+    nll = -np.sum(fam['loglik'](y, eta, disp)) + 0.5 * np.sum(b ** 2 / d) + 0.5 * logdet
     return nll, b
 
 
@@ -193,27 +251,31 @@ def lmm_posterior_var(Z_idxs, qs, sig2e, sig2bs):
     return _posterior_var(Z_idxs, qs, np.full(n, 1.0 / float(sig2e)), sig2bs)
 
 
-def glmm_posterior_var(Z_idxs, qs, f, sig2bs, b, family='binomial'):
+def glmm_posterior_var(Z_idxs, qs, y, f, sig2bs, b, family='binomial', theta=None):
     """Laplace posterior variances of GLMM random intercepts: the diagonal of
     (Z' W Z + D^-1)^-1 with W = -d^2 loglik / d eta^2 at the conditional modes b
-    (eta = f + Z b), as lme4's condVar for glmer. Stacked as in
+    (eta = f + Z b; observed information, so W may depend on y and the
+    dispersion ``theta`` for 'negbin'), as lme4's condVar for glmer. Stacked as in
     ``glmm_conditional_modes``; computed as in ``lmm_posterior_var``."""
     fam = _family(family)
     eta = np.asarray(f, dtype=np.float64) + _crossed_design(Z_idxs, qs) @ np.asarray(b, dtype=np.float64)
-    return _posterior_var(Z_idxs, qs, fam['W'](eta), sig2bs)
+    y = np.asarray(y, dtype=np.float64)
+    return _posterior_var(Z_idxs, qs, fam['W'](y, eta, theta), sig2bs)
 
 
 def glmm_marginal_mean(eta, var, family='binomial', n_nodes=30):
     """Mean of g^-1(eta + u) with u ~ N(0, var) elementwise: the population mean
-    for rows whose random effects are unknown (unseen levels). Poisson (log link):
-    exp(eta + var / 2). Binomial (logit): Gauss-Hermite quadrature with
+    for rows whose random effects are unknown (unseen levels). Poisson and negbin (log link):
+    exp(eta + var / 2). Probit: Phi(eta / sqrt(1 + var)). Binomial (logit): Gauss-Hermite quadrature with
     ``n_nodes`` nodes (relative error below 1e-6 for var <= 4). Rows with var = 0
     get g^-1(eta)."""
     fam = _family(family)
     eta = np.asarray(eta, dtype=np.float64)
     var = np.broadcast_to(np.asarray(var, dtype=np.float64), eta.shape)
-    if family == 'poisson':
+    if family in ('poisson', 'negbin'):
         return np.exp(eta + var / 2)
+    if family == 'binomial_probit':
+        return ndtr(eta / np.sqrt(1 + var))
     x, w = np.polynomial.hermite.hermgauss(n_nodes)
     out = fam['mean'](eta)
     pos = var > 0
@@ -224,40 +286,103 @@ def glmm_marginal_mean(eta, var, family='binomial', n_nodes=30):
     return out
 
 
-def glmm_laplace_nll_full(Z_idxs, qs, y, f, sig2bs, family='binomial'):
-    """Full-data Laplace NLL (lme4::glmer(nAGQ = 1)'s deviance / 2) at given
-    variance components, with f as an offset."""
+def glmm_laplace_nll_full(Z_idxs, qs, y, f, sig2bs, family='binomial', theta=None):
+    """Full-data Laplace NLL (lme4::glmer(nAGQ = 1)'s deviance / 2; glmmTMB's
+    negative log-likelihood for 'negbin' (nbinom2) and 'binomial_probit') at given
+    variance components (and dispersion ``theta`` for 'negbin'), with f as an offset."""
     y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
     d = np.repeat(np.asarray(sig2bs, dtype=np.float64), qs)
-    return _glmm_laplace_nll_full(_crossed_design(Z_idxs, qs), y, f, d, family=family)[0]
+    return _glmm_laplace_nll_full(_crossed_design(Z_idxs, qs), y, f, d, family=family, disp=theta)[0]
+
+
+def _central_grad(fun, x, h=1e-5):
+    """Value and central-difference gradient of a scalar function."""
+    x = np.asarray(x, dtype=np.float64)
+    g = np.empty_like(x)
+    for i in range(x.size):
+        e = np.zeros_like(x)
+        e[i] = h
+        g[i] = (fun(x + e) - fun(x - e)) / (2 * h)
+    return fun(x), g
+
+
+def _minimize_lbfgsb(fun, x0, bounds, pg_tol, jac=None):
+    """L-BFGS-B with one restart, reporting the status of the result that is kept.
+
+    An abnormal line search at a tight ftol usually means the optimum was reached to
+    machine precision: restart once; if neither run reports success, accept a
+    stationary point whose projected gradient (with respect to the parameters, here
+    log-variances) is below the absolute tolerance ``pg_tol``. Returns
+    (result, success, message)."""
+    from scipy.optimize import minimize
+    opts = {'ftol': 1e-14, 'gtol': 1e-9}
+    res = minimize(fun, x0, method='L-BFGS-B', jac=jac, bounds=bounds, options=opts)
+    success, message = bool(res.success), str(res.message)
+    if not success:
+        res2 = minimize(fun, res.x, method='L-BFGS-B', jac=jac, bounds=bounds, options=opts)
+        if res2.fun <= res.fun:
+            res = res2
+        # status of the result that is kept, not of the last run
+        success, message = bool(res.success), str(res.message)
+        if not success:
+            lo = np.array([b[0] for b in bounds])
+            hi = np.array([b[1] for b in bounds])
+            g = np.asarray(res.jac)
+            pg = np.where((res.x <= lo + 1e-8) & (g > 0) | (res.x >= hi - 1e-8) & (g < 0), 0.0, g)
+            pg_max = float(np.max(np.abs(pg)))
+            success = pg_max < pg_tol
+            message += ' (projected gradient %.2g)' % pg_max
+    return res, success, message
 
 
 def glmm_refit_variances(Z_idxs, qs, y, f, sig2bs_init, min_sig2=1e-6, max_sig2=1e3, family='binomial',
-                         info=None):
+                         info=None, theta_init=1.0, min_theta=1e-3, max_theta=1e6, pg_tol=1e-4):
     """Re-estimate (crossed) GLMM random-intercept variances after training:
     holding the network output f fixed as an offset, maximise the full-data
     Laplace likelihood over the variances (what lme4::glmer(nAGQ = 1) does with
     f as an offset). The minibatch loss alone biases these downward when levels
-    are spread thinly across batches. Optimises log-variances with bounded
-    Nelder-Mead from sig2bs_init. Returns (sig2bs, nll)."""
+    are spread thinly across batches.
+
+    Families without a dispersion parameter: optimises log-variances with
+    bounded Nelder-Mead from sig2bs_init and returns (sig2bs, nll).
+
+    'negbin': optimises (log sig2b..., log theta) jointly from (sig2bs_init,
+    theta_init), as glmmTMB(family = nbinom2) with f as an offset, and returns
+    (sig2bs, theta, nll). Bounded Nelder-Mead for up to 2 parameters, otherwise
+    L-BFGS-B with central-difference gradients (Nelder-Mead slows down with the
+    dimension); the reported status is that of the result kept."""
     from scipy.optimize import minimize
     y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
     Z = _crossed_design(Z_idxs, qs)
     qs = np.asarray(qs)
+    has_disp = _family(family)['n_disp'] > 0
+    K = len(np.atleast_1d(sig2bs_init))
     state = {'b': None}
 
-    def nll(log_s2):
-        d = np.repeat(np.exp(log_s2), qs)
-        value, state['b'] = _glmm_laplace_nll_full(Z, y, f, d, state['b'], family=family)
+    def nll(x):
+        d = np.repeat(np.exp(x[:K]), qs)
+        disp = np.exp(x[K]) if has_disp else None
+        value, state['b'] = _glmm_laplace_nll_full(Z, y, f, d, state['b'], family=family, disp=disp)
         return value
 
-    x0 = np.log(np.clip(np.asarray(sig2bs_init, dtype=np.float64), min_sig2 * 10, max_sig2 / 10))
+    x0 = np.log(np.clip(np.asarray(sig2bs_init, dtype=np.float64).reshape(-1), min_sig2 * 10, max_sig2 / 10))
     bounds = [(np.log(min_sig2), np.log(max_sig2))] * len(x0)
-    res = minimize(nll, x0, method='Nelder-Mead', bounds=bounds,
-                   options={'xatol': 1e-6, 'fatol': 1e-10, 'maxiter': 400 * len(x0), 'maxfev': 800 * len(x0)})
+    if has_disp:
+        x0 = np.r_[x0, np.log(np.clip(float(theta_init), min_theta * 10, max_theta / 10))]
+        bounds.append((np.log(min_theta), np.log(max_theta)))
+    if has_disp and len(x0) >= 3:
+        res, success, message = _minimize_lbfgsb(lambda x: _central_grad(nll, x), x0, bounds, pg_tol,
+                                                 jac=True)
+    else:
+        res = minimize(nll, x0, method='Nelder-Mead', bounds=bounds,
+                       options={'xatol': 1e-6, 'fatol': 1e-10, 'maxiter': 400 * len(x0),
+                                'maxfev': 800 * len(x0)})
+        success, message = bool(res.success), str(res.message)
     if info is not None:
-        info['refit_success'] = bool(res.success)
-        info['refit_message'] = str(res.message)
+        info['refit_success'] = success
+        info['refit_message'] = message
+    if has_disp:
+        return np.exp(res.x[:K]), float(np.exp(res.x[K])), float(res.fun)
     return np.exp(res.x), float(res.fun)
 
 
@@ -295,7 +420,6 @@ def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6
     training: holding the network output f fixed as an offset, maximise the exact
     full-data Gaussian likelihood (what lme4::lmer(REML = FALSE) does with f as an
     offset). Returns (sig2e, sig2bs, nll)."""
-    from scipy.optimize import minimize
     r = np.asarray(y, dtype=np.float64) - np.asarray(f, dtype=np.float64)
     Z = _crossed_design(Z_idxs, qs)
     ZtZ, rtr, qs = (Z.T @ Z).tocsr(), r @ r, np.asarray(qs)
@@ -306,25 +430,7 @@ def lmm_refit_variances(Z_idxs, qs, y, f, sig2e_init, sig2bs_init, min_sig2=1e-6
     x0 = np.log(np.clip(np.r_[sig2e_init, np.atleast_1d(sig2bs_init)].astype(np.float64),
                         min_sig2 * 10, max_sig2 / 10))
     bounds = [(np.log(min_sig2), np.log(max_sig2))] * len(x0)
-    res = minimize(nll, x0, method='L-BFGS-B', bounds=bounds, options={'ftol': 1e-14, 'gtol': 1e-9})
-    success, message = bool(res.success), str(res.message)
-    if not success:
-        # an abnormal line search at this tight ftol usually means the optimum was
-        # reached to machine precision: restart once and check the projected gradient
-        res2 = minimize(nll, res.x, method='L-BFGS-B', bounds=bounds, options={'ftol': 1e-14, 'gtol': 1e-9})
-        if res2.fun <= res.fun:
-            res = res2
-        # status of the result that is kept, not of the last run
-        success, message = bool(res.success), str(res.message)
-        if not success:
-            # accept a stationary point: projected gradient of the NLL with respect to the
-            # log-variances below an absolute tolerance (independent of the size of the NLL)
-            lo, hi = np.log(min_sig2), np.log(max_sig2)
-            g = np.asarray(res.jac)
-            pg = np.where((res.x <= lo + 1e-8) & (g > 0) | (res.x >= hi - 1e-8) & (g < 0), 0.0, g)
-            pg_max = float(np.max(np.abs(pg)))
-            success = pg_max < pg_tol
-            message += ' (projected gradient %.2g)' % pg_max
+    res, success, message = _minimize_lbfgsb(nll, x0, bounds, pg_tol)
     if info is not None:
         info['refit_success'] = success
         info['refit_message'] = message

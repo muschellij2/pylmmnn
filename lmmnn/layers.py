@@ -98,21 +98,98 @@ def _binomial_W(eta):
     return p * (1 - p)
 
 
-# GLMM families with their canonical link: mean, W = -d^2 loglik / d eta^2, and
-# the log-likelihood including constants (as lme4 reports it)
+_LOG_SQRT_2PI = 0.5 * np.log(2 * np.pi)
+_LOG_NDTR_CUT = -20.0
+
+
+def _log_ndtr(x):
+    """log Phi(x); TensorFlow has no log_ndtr. log(erfc(-x / sqrt 2) / 2) for
+    -20 <= x <= 0, log1p(-erfc(x / sqrt 2) / 2) for x > 0, and the asymptotic series
+    of Mills' ratio below -20, where erfc loses relative accuracy. Each branch gets
+    inputs clipped to its own range so that tf.where has finite gradients."""
+    xn = tf.clip_by_value(x, _LOG_NDTR_CUT, 0.0)
+    xp = tf.maximum(x, 0.0)
+    xa = tf.minimum(x, _LOG_NDTR_CUT)
+    neg = tf.math.log(0.5 * tf.math.erfc(-xn / np.sqrt(2.0)))
+    pos = tf.math.log1p(-0.5 * tf.math.erfc(xp / np.sqrt(2.0)))
+    r = 1.0 / xa ** 2
+    series = 1 - r * (1 - 3 * r * (1 - 5 * r * (1 - 7 * r * (1 - 9 * r * (1 - 11 * r)))))
+    asym = -0.5 * xa ** 2 - tf.math.log(-xa) - _LOG_SQRT_2PI + tf.math.log(series)
+    return tf.where(x < _LOG_NDTR_CUT, asym, tf.where(x > 0, pos, neg))
+
+
+def _probit_parts(y, eta):
+    """s = 2y - 1, lambda = phi(s eta) / Phi(s eta) (inverse Mills ratio), log Phi(s eta)."""
+    s = 2 * y - 1
+    se = s * eta
+    log_cdf = _log_ndtr(se)
+    lam = tf.exp(-0.5 * se ** 2 - _LOG_SQRT_2PI - log_cdf)
+    return s, se, lam, log_cdf
+
+
+def _probit_W(y, eta, disp):
+    # observed information -d^2 loglik / d eta^2 = lambda (lambda + s eta) > 0 (Phi is log-concave)
+    _, se, lam, _ = _probit_parts(y, eta)
+    return lam * (lam + se)
+
+
+def _negbin_loglik(y, eta, theta):
+    # NB2 with log link, written with softplus(eta - log theta) = log((theta + mu) / theta)
+    log_theta = tf.math.log(theta)
+    sp = tf.math.softplus(eta - log_theta)
+    return (tf.math.lgamma(y + theta) - tf.math.lgamma(theta) - tf.math.lgamma(y + 1)
+            - (theta + y) * sp + y * (eta - log_theta))
+
+
+def _negbin_grad(y, eta, theta):
+    # theta (y - mu) / (theta + mu) with r = mu / (theta + mu) = sigmoid(eta - log theta)
+    r = tf.sigmoid(eta - tf.math.log(theta))
+    return y - (y + theta) * r
+
+
+def _negbin_W(y, eta, theta):
+    # observed information theta mu (y + theta) / (theta + mu)^2 = (y + theta) r (1 - r),
+    # > 0 for every y >= 0
+    r = tf.sigmoid(eta - tf.math.log(theta))
+    return (y + theta) * r * (1 - r)
+
+
+# GLMM families: loglik(y, eta, disp) including constants (as lme4 / glmmTMB report
+# it), its derivative grad(y, eta, disp) = d loglik / d eta, the observed information
+# W(y, eta, disp) = -d^2 loglik / d eta^2 (the exact Laplace approximation; for the
+# canonical links it equals the expected information and does not depend on y),
+# the inverse link mean(eta), the number of dispersion parameters n_disp (disp is
+# ignored when 0) and damp (cap the Newton move in eta: unbounded means).
 GLMM_FAMILIES = {
-    'binomial': dict(mean=tf.sigmoid, W=_binomial_W,
-                     loglik=lambda y, eta: y * eta - tf.math.softplus(eta)),
-    'poisson': dict(mean=tf.exp, W=tf.exp,
-                    loglik=lambda y, eta: y * eta - tf.exp(eta) - tf.math.lgamma(y + 1)),
+    'binomial': dict(mean=tf.sigmoid,
+                     grad=lambda y, eta, disp: y - tf.sigmoid(eta),
+                     W=lambda y, eta, disp: _binomial_W(eta),
+                     loglik=lambda y, eta, disp: y * eta - tf.math.softplus(eta),
+                     n_disp=0, damp=False),
+    'poisson': dict(mean=tf.exp,
+                    grad=lambda y, eta, disp: y - tf.exp(eta),
+                    W=lambda y, eta, disp: tf.exp(eta),
+                    loglik=lambda y, eta, disp: y * eta - tf.exp(eta) - tf.math.lgamma(y + 1),
+                    n_disp=0, damp=True),
+    'binomial_probit': dict(mean=lambda eta: 0.5 * tf.math.erfc(-eta / np.sqrt(2.0)),
+                            grad=lambda y, eta, disp: (lambda p: p[0] * p[2])(_probit_parts(y, eta)),
+                            W=_probit_W,
+                            loglik=lambda y, eta, disp: _probit_parts(y, eta)[3],
+                            n_disp=0, damp=False),
+    'negbin': dict(mean=tf.exp, grad=_negbin_grad, W=_negbin_W, loglik=_negbin_loglik,
+                   n_disp=1, damp=True),
 }
+
+# bounds of the negative binomial dispersion theta in the minibatch loss
+THETA_MIN, THETA_MAX = 1e-3, 1e4
 
 
 def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.float32, family='binomial',
-                     return_step=False):
+                     return_step=False, disp=None):
     """Laplace approximation to the negative log-likelihood of a GLMM (family
-    'binomial' with logit link, or 'poisson' with log link) with one or more
-    (possibly crossed) random intercepts, for one minibatch.
+    'binomial' with logit link, 'binomial_probit', 'poisson' with log link or
+    'negbin', NB2 with log link and dispersion ``disp`` = theta, Var = mu + mu^2 / theta)
+    with one or more (possibly crossed) random intercepts, for one minibatch.
 
     eta = y_pred + sum_k Z_k b_k, b_k ~ N(0, sig2bs[k] I). The random part
     a = Z b ~ N(0, Sigma), Sigma = sum_k sig2bs[k] Z_k Z_k', is integrated out
@@ -120,8 +197,11 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
     (Rasmussen & Williams 2006, Algorithm 3.1), so neither D^-1 nor a per-level
     design is needed. The Newton iterations are unrolled, so gradients include
     the dependence of the mode on f and the variance components. This is the
-    quantity lme4::glmer(nAGQ = 1) evaluates (its deviance / 2). Computed in
-    float64 and returned as ``out_dtype``.
+    quantity lme4::glmer(nAGQ = 1) evaluates (its deviance / 2) for the canonical
+    links; for the non-canonical links (probit, negbin) W is the observed
+    information, so this is the exact Laplace approximation that glmmTMB
+    computes (lme4 uses the expected information there). Computed in float64
+    and returned as ``out_dtype``.
 
     a = Sigma alpha is recomputed after every update of alpha, so the quadratic
     term alpha'a = a' Sigma^-1 a and the log-determinant (refactorised at the
@@ -141,21 +221,25 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
     eye = tf.eye(n, dtype=dtype)
 
     fam = GLMM_FAMILIES[family]
+    if fam['n_disp']:
+        if disp is None:
+            raise ValueError("family %r needs the dispersion parameter disp" % family)
+        disp = tf.reshape(tf.cast(disp, dtype), [])
 
     def factor(a):
-        p = fam['mean'](f + a)
-        W = fam['W'](f + a)
+        g = fam['grad'](y, f + a, disp)
+        W = fam['W'](y, f + a, disp)
         sW = tf.sqrt(W)
         L = tf.linalg.cholesky(eye + sW[:, None] * Sigma * sW[None, :])
-        return p, W, sW, L
+        return g, W, sW, L
 
     a = tf.zeros([n], dtype)
     alpha = tf.zeros([n], dtype)
     step = tf.constant(np.inf, dtype)
-    damp = family != 'binomial'
+    damp = fam['damp']
     for _ in range(n_iter):
-        p, W, sW, L = factor(a)
-        b = W * a + (y - p)
+        g, W, sW, L = factor(a)
+        b = W * a + g
         v = tf.linalg.triangular_solve(L, (sW * tf.linalg.matvec(Sigma, b))[:, None], lower=True)
         alpha_new = b - sW * tf.reshape(tf.linalg.triangular_solve(L, v, lower=True, adjoint=True), [-1])
         if damp:
@@ -173,7 +257,7 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
     _, _, _, L = factor(a)
     eta = f + a
     nll = (0.5 * tf.reduce_sum(alpha * a)
-           - tf.reduce_sum(fam['loglik'](y, eta))
+           - tf.reduce_sum(fam['loglik'](y, eta, disp))
            + tf.reduce_sum(tf.math.log(tf.linalg.diag_part(L))))
     if return_step:
         return tf.cast(nll, out_dtype), step
@@ -191,7 +275,7 @@ class NLL(Layer):
 
     def __init__(self, mode, sig2e, sig2bs, rhos=[], weibull_init=[], est_cors=[],
                  Z_non_linear=False, dist_matrix=None, family='binomial', glmm_method='quadrature',
-                 **kwargs):
+                 theta=1.0, **kwargs):
         super().__init__(**kwargs)
         self._init_config = dict(
             mode=mode, sig2e=None if sig2e is None else np.asarray(sig2e, np.float64).tolist(),
@@ -199,7 +283,7 @@ class NLL(Layer):
             weibull_init=np.asarray(weibull_init, np.float64).tolist(), est_cors=list(est_cors),
             Z_non_linear=bool(Z_non_linear),
             dist_matrix=None if dist_matrix is None else np.asarray(dist_matrix, np.float64).tolist(),
-            family=family, glmm_method=glmm_method)
+            family=family, glmm_method=glmm_method, theta=float(theta))
         if dist_matrix is not None:
             dist_matrix = np.asarray(dist_matrix, dtype=np.float32)  # also when rebuilt from a config list
         self.mode = mode
@@ -236,6 +320,11 @@ class NLL(Layer):
             self.nGQ = 5
             self.x_ks, self.w_ks = np.polynomial.hermite.hermgauss(self.nGQ)
             self.laplace_iters = 20
+            if GLMM_FAMILIES[family]['n_disp']:
+                # negative binomial dispersion, trained on the log scale
+                self.log_theta = self._weight(
+                    'log_theta', np.log(np.clip(theta, THETA_MIN, THETA_MAX)),
+                    _Clip(float(np.log(THETA_MIN)), float(np.log(THETA_MAX))))
         if self.mode == 'survival':
             self.weibull_lambda = self._weight('weibull_lambda', weibull_init[0], _clip_min(1e-5))
             self.weibull_nu = self._weight('weibull_nu', weibull_init[1], _clip_min(1e-5))
@@ -256,6 +345,13 @@ class NLL(Layer):
                                constraint=constraint, trainable=True)
 
     @property
+    def theta(self):
+        """Negative binomial dispersion (None for families without one)."""
+        if not hasattr(self, 'log_theta'):
+            return None
+        return tf.exp(self.log_theta)
+
+    @property
     def rhos(self):
         """The estimated correlations, in ``est_cors`` order."""
         return _raw_to_rhos(self.rhos_raw, self._cor_pairs, self.n_re)
@@ -264,7 +360,9 @@ class NLL(Layer):
         if self.mode in ['intercepts', 'spatial', 'spatial_embedded', 'spatial_and_categoricals']:
             return self.sig2e.numpy(), self.sig2bs.numpy(), [], []
         if self.mode == 'glmm':
-            return None, self.sig2bs.numpy(), [], []
+            # extra parameters: [theta] for the negative binomial family
+            extra = [float(self.theta.numpy())] if hasattr(self, 'log_theta') else []
+            return None, self.sig2bs.numpy(), [], extra
         if self.mode == 'survival':
             return None, self.sig2bs.numpy(), [], [self.weibull_lambda.numpy(), self.weibull_nu.numpy()]
         if hasattr(self, 'rhos_raw'):
@@ -336,10 +434,10 @@ class NLL(Layer):
         """GLMM random-intercept NLL. Logistic with one random intercept:
         Gauss-Hermite quadrature per cluster in the minibatch (as in the paper),
         in log space with segment sums, unless glmm_method='laplace'. Several
-        crossed random intercepts, or the Poisson family: Laplace approximation."""
+        crossed random intercepts, or any other family: Laplace approximation."""
         if len(Z_idxs) > 1 or self.family != 'binomial' or self.glmm_method == 'laplace':
             return glmm_laplace_nll(y_true, y_pred, Z_idxs, self.sig2bs, self.laplace_iters,
-                                    family=self.family)
+                                    family=self.family, disp=self.theta)
         Z_idx = tf.reshape(tf.cast(Z_idxs[0], tf.int64), [-1])
         seg = Z_idx - tf.reduce_min(Z_idx)
         n_seg = tf.cast(tf.reduce_max(seg) + 1, tf.int32)

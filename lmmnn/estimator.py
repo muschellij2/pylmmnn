@@ -14,8 +14,8 @@ import warnings
 from lmmnn.calc_b_hat import (GLMM_FAMILIES, calc_b_hat, glmm_conditional_modes, glmm_marginal_mean,
                               glmm_posterior_var, glmm_refit_variances, lmm_posterior_var,
                               lmm_refit_variances)
-from lmmnn.inference import (LOGISTIC_VARIANCE, glmm_variance_cov, icc_table, lmm_variance_cov,
-                              variance_table)
+from lmmnn.inference import (LOGISTIC_VARIANCE, PROBIT_VARIANCE, glmm_variance_cov, icc_table,
+                              lmm_variance_cov, variance_table)
 from lmmnn.layers import NLL
 from lmmnn.nn import _as_input, add_layers_functional
 from lmmnn.utils import get_dummies
@@ -49,6 +49,9 @@ class _VarianceHistory(keras.callbacks.Callback):
             row['sigma2_b%d' % k] = float(v)
         for k, v in enumerate(np.atleast_1d(np.asarray(rhos, dtype=np.float64)) if rhos is not None else []):
             row['rho%d' % k] = float(v)
+        layer = self.model.get_layer('nll')
+        if getattr(layer, 'theta', None) is not None:
+            row['theta'] = float(layer.theta.numpy())
         self.rows.append(row)
 
     def frame(self):
@@ -82,9 +85,16 @@ class LMMNN(BaseEstimator):
           5-point Gauss-Hermite rule, still used by the original ``reg_nn_*``
           functions for one random intercept, snaps the random effects to its
           grid once clusters have more than a few dozen rows.
-    family : {'binomial', 'poisson'}
+    family : {'binomial', 'binomial_probit', 'poisson', 'negbin'}
         ``'glmm'`` mode only: ``'binomial'`` for a 0/1 response (logit link),
-        ``'poisson'`` for counts (log link). Ignored in other modes.
+        ``'binomial_probit'`` for a 0/1 response with the probit link,
+        ``'poisson'`` for counts (log link), ``'negbin'`` for overdispersed counts
+        (negative binomial NB2, log link, ``Var(y | b) = mu + mu**2 / theta``; the
+        dispersion ``theta`` is learnt with the network and re-estimated by the
+        refit). Ignored in other modes. For the non-canonical links (probit,
+        negbin) the Laplace approximation uses the observed information, as
+        glmmTMB does (lme4 uses the expected information, so its Laplace
+        likelihood differs slightly).
     hidden_units : sequence of int
         Sizes of the hidden layers of ``f``.
     dropout : float or sequence of float or None
@@ -148,6 +158,9 @@ class LMMNN(BaseEstimator):
     sigma2_b_ : dict mapping a random-effect name to its variance
     sigma2_e_minibatch_, sigma2_b_minibatch_ : the variances as learnt by SGD
         (equal to ``sigma2_e_`` / ``sigma2_b_`` unless ``refit_variances`` applied)
+    theta_, theta_minibatch_ : float or None
+        ``family='negbin'``: the dispersion theta (refit, and as learnt by SGD);
+        None for other families and modes
     variance_gap_ : dict, relative difference ``|SGD - refit| / refit`` per
         variance component (modes with a refit; empty otherwise)
     variance_history_ : DataFrame of the SGD variance components at the end of
@@ -236,6 +249,9 @@ class LMMNN(BaseEstimator):
             if self.mode == 'slopes' and G.shape[1] != 1:
                 raise ValueError("mode=%r supports a single grouping variable" % self.mode)
             self.group_names_ = [str(c) for c in G.columns]
+            if self.mode == 'glmm' and self.family == 'negbin' and 'theta' in self.group_names_:
+                raise ValueError("a grouping factor cannot be named 'theta' with family='negbin' "
+                                 "(the name of the dispersion parameter)")
             self.categories_ = [pd.Index(pd.unique(G.iloc[:, k])).sort_values() for k in range(G.shape[1])]
             for name, cats in zip(self.group_names_, self.categories_):
                 if len(cats) < 2:
@@ -296,7 +312,7 @@ class LMMNN(BaseEstimator):
             sl = slice(s0, s0 + bs)
             _, step = glmm_laplace_nll(y[sl], f[sl], [codes[sl, k] for k in range(codes.shape[1])],
                                        np.asarray(sig2bs, np.float64), n_iter=layer.laplace_iters,
-                                       family=self.family, return_step=True)
+                                       family=self.family, return_step=True, disp=self.theta_minibatch_)
             steps.append(float(step))
         self.laplace_max_step_ = max(steps) if steps else 0.0
         if self.laplace_max_step_ > tol:
@@ -333,10 +349,10 @@ class LMMNN(BaseEstimator):
         if self.mode == 'glmm':
             if self.family not in GLMM_FAMILIES:
                 raise ValueError("family must be one of %s" % (tuple(GLMM_FAMILIES),))
-            if self.family == 'binomial' and not np.isin(y, [0, 1]).all():
-                raise ValueError("mode='glmm' with family='binomial' needs a 0/1 response")
-            if self.family == 'poisson' and (np.any(y < 0) or np.any(y != np.round(y))):
-                raise ValueError("family='poisson' needs non-negative integer counts")
+            if self.family in ('binomial', 'binomial_probit') and not np.isin(y, [0, 1]).all():
+                raise ValueError("mode='glmm' with family=%r needs a 0/1 response" % self.family)
+            if self.family in ('poisson', 'negbin') and (np.any(y < 0) or np.any(y != np.round(y))):
+                raise ValueError("family=%r needs non-negative integer counts" % self.family)
         est_cors = list(self.estimate_cors) if self.mode == 'slopes' else []
 
         dist_matrix = None
@@ -412,7 +428,9 @@ class LMMNN(BaseEstimator):
         self.validation_index_ = np.sort(order[val])
 
         # variance components
-        sig2e, sig2bs, rhos, _ = model.get_layer('nll').get_vars()
+        sig2e, sig2bs, rhos, extra = model.get_layer('nll').get_vars()
+        theta = float(extra[0]) if self.mode == 'glmm' and self.family == 'negbin' else None
+        self.theta_ = self.theta_minibatch_ = theta
         at_floor = [k for k, v in zip(range(np.size(sig2bs)), np.atleast_1d(sig2bs)) if v <= 1e-10]
         if sig2e is not None and float(sig2e) <= 1e-10:
             at_floor.append('residual')
@@ -453,10 +471,24 @@ class LMMNN(BaseEstimator):
                 sig2e, sig2bs = s2e_r, s2b_r
                 self.sigma2_e_ = float(s2e_r)
         elif self.mode == 'glmm':
-            s2b_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info)
+            if theta is not None:
+                s2b_r, theta_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs, family=self.family,
+                                                         info=info, theta_init=theta)
+            else:
+                s2b_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info)
             refit = dict(zip(self.group_names_, s2b_r.tolist()))
+            if theta is not None:
+                refit['theta'] = theta_r
+                if theta_r > 1e5:
+                    warnings.warn(
+                        "The negative binomial dispersion theta reached %.3g (refit upper bound 1e6): "
+                        "no overdispersion is detected beyond the random effects, and the model is "
+                        "practically Poisson; family='poisson' gives the same fit." % theta_r,
+                        RuntimeWarning, stacklevel=2)
             if self.refit_variances:
                 sig2bs = s2b_r
+                if theta is not None:
+                    theta = self.theta_ = theta_r
         self.variance_cov_ = None
         if refit is not None and self.refit_variances:
             self._variance_information(z_list, qs, y, f_tr, refit)
@@ -464,6 +496,8 @@ class LMMNN(BaseEstimator):
             sgd = dict(self.sigma2_b_minibatch_)
             if self.sigma2_e_minibatch_ is not None:
                 sgd['residual'] = self.sigma2_e_minibatch_
+            if self.theta_minibatch_ is not None:
+                sgd['theta'] = self.theta_minibatch_
             self.variance_gap_ = {k: abs(sgd[k] - v) / max(v, 1e-8) for k, v in refit.items()}
             if self.refit_variances:
                 self.sigma2_b_ = dict(zip(self.group_names_, np.asarray(sig2bs, dtype=np.float64).tolist()))
@@ -481,10 +515,11 @@ class LMMNN(BaseEstimator):
         if self.mode == 'spatial':
             self._fit_spatial_blup(codes[:, 0], y - f_tr, dist_matrix, sig2bs)
         elif self.mode == 'glmm':
-            b_hat = glmm_conditional_modes(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info)
+            b_hat = glmm_conditional_modes(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info,
+                                           theta=theta)
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
-            self._set_posterior_var(lambda: glmm_posterior_var(z_list, qs, f_tr, sig2bs, b_hat,
-                                                                family=self.family), qs)
+            self._set_posterior_var(lambda: glmm_posterior_var(z_list, qs, y, f_tr, sig2bs, b_hat,
+                                                                family=self.family, theta=theta), qs)
         else:
             X_df = pd.DataFrame({'z%d' % k: codes[:, k] for k in range(codes.shape[1])})
             if t is not None:
@@ -506,6 +541,9 @@ class LMMNN(BaseEstimator):
         try:
             if self.mode == 'intercepts':
                 cov, ok = lmm_variance_cov(z_list, qs, y - f_tr, theta[0], theta[1:])
+            elif 'theta' in refit:  # negbin: (variances..., theta), theta last
+                cov, ok = glmm_variance_cov(z_list, qs, y, f_tr, theta[:-1], family=self.family,
+                                            theta=theta[-1])
             else:
                 cov, ok = glmm_variance_cov(z_list, qs, y, f_tr, theta, family=self.family)
         except Exception as e:  # noqa: BLE001  (inference must not break a fit)
@@ -531,23 +569,29 @@ class LMMNN(BaseEstimator):
         accounts for it). A variance estimated as 0 (at its bound) has no
         interval (NaN). The ICC of factor k is ``s2b_k / (sum_j s2b_j + s2e)``;
         for 'binomial' it is on the latent (logit) scale with residual variance
-        pi^2 / 3; for 'poisson' no ICC is reported, because the response-scale
-        ICC depends on the mean.
+        pi^2 / 3; for 'binomial_probit' on the latent (probit) scale with residual
+        variance 1; for 'poisson' and 'negbin' no ICC is reported, because the
+        response-scale ICC depends on the mean. For 'negbin' a 'theta' row gives
+        the dispersion with its interval (log scale), from the same information
+        matrix (the variances and theta are estimated jointly).
 
         Returns a DataFrame indexed by name ('residual', each grouping factor,
-        'icc:<factor>') with columns estimate, std_error, lower, upper.
+        'theta', 'icc:<factor>') with columns estimate, std_error, lower, upper.
         """
         if getattr(self, 'variance_cov_', None) is None:
             raise ValueError("variance_summary() needs a fitted model in 'intercepts' or 'glmm' mode "
                              "with refit_variances=True")
         names = list(self.variance_cov_.index)
         cov = self.variance_cov_.to_numpy()
-        theta = np.array([self.variance_components_[k] for k in names], dtype=np.float64)
+        vc = self.variance_components_
+        theta = np.array([self.theta_ if k == 'theta' else vc[k] for k in names], dtype=np.float64)
         rows = variance_table(names, theta, cov, level)
         if self.mode == 'intercepts':
             rows += icc_table(self.group_names_, theta, cov, None, level)
         elif self.family == 'binomial':
             rows += icc_table(self.group_names_, theta, cov, LOGISTIC_VARIANCE, level)
+        elif self.family == 'binomial_probit':
+            rows += icc_table(self.group_names_, theta, cov, PROBIT_VARIANCE, level)
         out = pd.DataFrame(rows, columns=['name', 'estimate', 'std_error', 'lower', 'upper']).set_index('name')
         out.index.name = None
         return out
@@ -690,15 +734,17 @@ class LMMNN(BaseEstimator):
     def predict(self, X, groups=None, time=None, coords=None, include_random_effects=True,
                 new_groups='marginal', return_std=False):
         """Predict f(X) + Z b_hat; for 'glmm', on the response scale (the
-        probability that y = 1 for 'binomial', the mean count for 'poisson').
+        probability that y = 1 for 'binomial' / 'binomial_probit', the mean count
+        for 'poisson' / 'negbin').
 
         new_groups : {'marginal', 'zero'}
             'glmm' mode only, for rows with a level not seen in training (its
             random effect is unknown, b_k ~ N(0, sigma2_b_[k])). ``'marginal'``
             (default) returns the mean over the unseen factors' effects, the
             population mean for a new group: ``exp(eta + sum s2b_k / 2)`` for
-            'poisson' and E[logistic(eta + u)], u ~ N(0, sum s2b_k), by 30-point
-            Gauss-Hermite quadrature for 'binomial'. eta = f(X) plus the effects of
+            'poisson' and 'negbin', E[logistic(eta + u)], u ~ N(0, sum s2b_k), by 30-point
+            Gauss-Hermite quadrature for 'binomial', and Phi(eta / sqrt(1 + sum s2b_k))
+            for 'binomial_probit'. eta = f(X) plus the effects of
             the row's seen levels, so a row with one crossed level seen and one
             unseen integrates over the unseen factor only. ``'zero'`` sets unseen
             effects to 0 and returns g^-1(eta), the response of a typical (median)
