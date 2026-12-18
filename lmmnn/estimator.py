@@ -13,6 +13,8 @@ import warnings
 
 from lmmnn.calc_b_hat import (GLMM_FAMILIES, calc_b_hat, glmm_conditional_modes, glmm_refit_variances,
                               lmm_refit_variances)
+from lmmnn.inference import (LOGISTIC_VARIANCE, glmm_variance_cov, icc_table, lmm_variance_cov,
+                              variance_table)
 from lmmnn.layers import NLL
 from lmmnn.nn import _as_input, add_layers_functional
 from lmmnn.utils import get_dummies
@@ -148,6 +150,11 @@ class LMMNN(BaseEstimator):
     variance_history_ : DataFrame of the SGD variance components at the end of
         each epoch (to see whether they had levelled off)
     best_epoch_ : epoch whose weights were kept (``n_epochs_`` if not restored)
+    variance_cov_ : DataFrame or None
+        Covariance of the log-variances from the observed information of the
+        full-data refit, with f(X) treated as known ('intercepts' and 'glmm' with
+        ``refit_variances=True``; None otherwise). ``variance_summary()`` turns it
+        into standard errors and Wald intervals for the variances and ICCs.
     converged_ : dict
         Solver status after fitting: ``'refit'`` (the full-data variance refit
         reported success), ``'random_effects'`` (conditional modes converged;
@@ -436,6 +443,9 @@ class LMMNN(BaseEstimator):
             refit = dict(zip(self.group_names_, s2b_r.tolist()))
             if self.refit_variances:
                 sig2bs = s2b_r
+        self.variance_cov_ = None
+        if refit is not None and self.refit_variances:
+            self._variance_information(z_list, qs, y, f_tr, refit)
         if refit is not None:
             sgd = dict(self.sigma2_b_minibatch_)
             if self.sigma2_e_minibatch_ is not None:
@@ -468,6 +478,60 @@ class LMMNN(BaseEstimator):
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
         self._record_convergence(info)
         return self
+
+    def _variance_information(self, z_list, qs, y, f_tr, refit):
+        """Observed information of the refit's likelihood: ``variance_cov_``, the
+        covariance of the log-variances (f(X) treated as known)."""
+        names = list(refit)
+        theta = np.array([refit[k] for k in names], dtype=np.float64)
+        try:
+            if self.mode == 'intercepts':
+                cov, ok = lmm_variance_cov(z_list, qs, y - f_tr, theta[0], theta[1:])
+            else:
+                cov, ok = glmm_variance_cov(z_list, qs, y, f_tr, theta, family=self.family)
+        except Exception as e:  # noqa: BLE001  (inference must not break a fit)
+            cov, ok = np.full((len(names), len(names)), np.nan), False
+            warnings.warn("Could not compute standard errors for the variance components (%r)." % (e,),
+                          RuntimeWarning, stacklevel=3)
+        else:
+            if not ok:
+                warnings.warn("The information matrix of the variance refit is not positive definite; "
+                              "standard errors are not available.", RuntimeWarning, stacklevel=3)
+        self.variance_cov_ = pd.DataFrame(cov, index=names, columns=names)
+
+    def variance_summary(self, level=0.95):
+        """Variance components and ICCs with approximate standard errors and Wald
+        intervals, from the observed information of the full-data refit.
+
+        Available after fitting in 'intercepts' and 'glmm' modes with
+        ``refit_variances=True``. Intervals are built on the log scale for
+        variances and the logit scale for ICCs. **f(X) is treated as known**, as
+        in Wald inference for a mixed model with a fixed offset: the intervals do
+        not include the uncertainty from training the network, so they are too
+        narrow when f is poorly determined (a bootstrap that retrains the network
+        accounts for it). A variance estimated as 0 (at its bound) has no
+        interval (NaN). The ICC of factor k is ``s2b_k / (sum_j s2b_j + s2e)``;
+        for 'binomial' it is on the latent (logit) scale with residual variance
+        pi^2 / 3; for 'poisson' no ICC is reported, because the response-scale
+        ICC depends on the mean.
+
+        Returns a DataFrame indexed by name ('residual', each grouping factor,
+        'icc:<factor>') with columns estimate, std_error, lower, upper.
+        """
+        if getattr(self, 'variance_cov_', None) is None:
+            raise ValueError("variance_summary() needs a fitted model in 'intercepts' or 'glmm' mode "
+                             "with refit_variances=True")
+        names = list(self.variance_cov_.index)
+        cov = self.variance_cov_.to_numpy()
+        theta = np.array([self.variance_components_[k] for k in names], dtype=np.float64)
+        rows = variance_table(names, theta, cov, level)
+        if self.mode == 'intercepts':
+            rows += icc_table(self.group_names_, theta, cov, None, level)
+        elif self.family == 'binomial':
+            rows += icc_table(self.group_names_, theta, cov, LOGISTIC_VARIANCE, level)
+        out = pd.DataFrame(rows, columns=['name', 'estimate', 'std_error', 'lower', 'upper']).set_index('name')
+        out.index.name = None
+        return out
 
     def _record_convergence(self, info):
         """Collect solver status into ``converged_`` (and ``solver_info_``); warn on failure."""
