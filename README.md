@@ -47,9 +47,21 @@ can be biased downward when a level has few observations in any one batch. So by
 (`refit_variances=True`) the variances are re-estimated after training on the full training data with f(X) held
 fixed, by maximising the Laplace likelihood (what glmer does with f(X) as an offset), and the random effects are
 then predicted with them. In a simulation with true variances 0.76 and 2.15 (glmer with the true f: 0.83, 2.09),
-the minibatch estimates were 0.64 and 1.22 and the refit gave 0.83 and 2.08; test AUC was 0.82 either way, versus
-0.66 when only one random effect was modelled. That is one simulation: in replicated runs elsewhere a downward bias
-was not always detectable, but the minibatch estimates were consistently far noisier than the refit.
+the minibatch estimates (trained to convergence) were 0.64 and 1.22 and the refit gave 0.83 and 2.08; test AUC
+was 0.82 either way, versus 0.66 when only one random effect was modelled. That is one simulation: in replicated
+runs elsewhere a downward bias was not always detectable, but the minibatch estimates were consistently far noisier
+than the refit.
+
+The same refit is the default for Gaussian random intercepts: after training, the residual and random-intercept
+variances are re-estimated by maximum likelihood on the full training data with f(X) held fixed
+(`lme4::lmer(REML = FALSE)` with f(X) as an offset). The variances learnt by SGD lag the network, so when early
+stopping ends training they have usually not converged: in one simulated example the SGD estimate of a random
+intercept variance of 0.25 was still 0.54 at the best validation epoch, while the full-data estimate given that
+epoch's f was 0.24. Early stopping now restores the best epoch's weights (`restore_best_weights=True`) instead of
+keeping a network that has overfit for `patience` more epochs. The SGD estimates are kept in
+`sigma2_e_minibatch_` and `sigma2_b_minibatch_`, their trajectory per epoch in `variance_history_`, and their
+relative distance from the refit in `variance_gap_`; with `refit_variances=False` a warning is raised when that
+distance exceeds `variance_tol` (20%).
 
 `LMMNN` wraps the `NLL` Keras layer (`from lmmnn import NLL`), which can also be used directly in custom
 architectures. The research functions used for the papers (`lmmnn.nn.reg_nn_lmm`, also covering the
