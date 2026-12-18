@@ -11,7 +11,8 @@ from tensorflow.keras.layers import Dense, Input
 
 import warnings
 
-from lmmnn.calc_b_hat import calc_b_hat, glmm_conditional_modes, glmm_refit_variances, lmm_refit_variances
+from lmmnn.calc_b_hat import (GLMM_FAMILIES, calc_b_hat, glmm_conditional_modes, glmm_refit_variances,
+                              lmm_refit_variances)
 from lmmnn.layers import NLL
 from lmmnn.nn import _as_input, add_layers_functional
 from lmmnn.utils import get_dummies
@@ -69,13 +70,16 @@ class LMMNN(BaseEstimator):
           coefficients on ``time, time**2, ..., time**slope_degree``.
         * ``'spatial'``: Gaussian-process random effect over 2-D ``coords`` with
           kernel ``sigma2_b0 * exp(-d**2 / (2 * sigma2_b1))``.
-        * ``'glmm'``: binary response, logistic link, one or more (crossed) random
-          intercepts. The loss is the Laplace approximation (as in
-          ``lme4::glmer``) and the random effects are conditional modes (as
-          ``lme4::ranef`` returns). The paper's fixed 5-point Gauss-Hermite rule,
-          still used by the original ``reg_nn_*`` functions for one random
-          intercept, snaps the random effects to its grid once clusters have
-          more than a few dozen rows.
+        * ``'glmm'``: generalized linear mixed model with one or more (crossed)
+          random intercepts; see ``family``. The loss is the Laplace
+          approximation (as in ``lme4::glmer``) and the random effects are
+          conditional modes (as ``lme4::ranef`` returns). The paper's fixed
+          5-point Gauss-Hermite rule, still used by the original ``reg_nn_*``
+          functions for one random intercept, snaps the random effects to its
+          grid once clusters have more than a few dozen rows.
+    family : {'binomial', 'poisson'}
+        ``'glmm'`` mode only: ``'binomial'`` for a 0/1 response (logit link),
+        ``'poisson'`` for counts (log link). Ignored in other modes.
     hidden_units : sequence of int
         Sizes of the hidden layers of ``f``.
     dropout : float or sequence of float or None
@@ -140,12 +144,13 @@ class LMMNN(BaseEstimator):
     history_ : Keras History
     """
 
-    def __init__(self, mode='intercepts', hidden_units=(100, 50, 25, 12), dropout=None,
+    def __init__(self, mode='intercepts', family='binomial', hidden_units=(100, 50, 25, 12), dropout=None,
                  activation='relu', slope_degree=1, estimate_cors=(), batch_size=100,
                  epochs=100, patience=10, learning_rate=0.001, validation_split=0.1,
                  restore_best_weights=True, max_n_blup=10000, refit_variances=True,
                  variance_tol=0.2, random_state=None, verbose=0):
         self.mode = mode
+        self.family = family
         self.hidden_units = hidden_units
         self.dropout = dropout
         self.activation = activation
@@ -228,8 +233,13 @@ class LMMNN(BaseEstimator):
         n = X.shape[0]
         if y.shape[0] != n:
             raise ValueError("X and y have different numbers of rows")
-        if self.mode == 'glmm' and not np.isin(y, [0, 1]).all():
-            raise ValueError("mode='glmm' needs a 0/1 response")
+        if self.mode == 'glmm':
+            if self.family not in GLMM_FAMILIES:
+                raise ValueError("family must be one of %s" % (tuple(GLMM_FAMILIES),))
+            if self.family == 'binomial' and not np.isin(y, [0, 1]).all():
+                raise ValueError("mode='glmm' with family='binomial' needs a 0/1 response")
+            if self.family == 'poisson' and (np.any(y < 0) or np.any(y != np.round(y))):
+                raise ValueError("family='poisson' needs non-negative integer counts")
         est_cors = list(self.estimate_cors) if self.mode == 'slopes' else []
 
         dist_matrix = None
@@ -265,6 +275,7 @@ class LMMNN(BaseEstimator):
         f_out = Dense(1, name='f')(hidden)
         nll = NLL(self.mode, 1.0, np.ones(n_sig2bs, dtype=np.float32),
                   np.zeros(len(est_cors), dtype=np.float32), [], est_cors, False, dist_matrix,
+                  family=self.family if self.mode == 'glmm' else 'binomial',
                   glmm_method='laplace', name='nll')(y_input, f_out, Z_inputs)
         model = Model(inputs=[X_input, y_input] + Z_inputs, outputs=nll)
         model.compile(optimizer=keras.optimizers.Adam(self.learning_rate), jit_compile=False)
@@ -328,7 +339,7 @@ class LMMNN(BaseEstimator):
                 sig2e, sig2bs = s2e_r, s2b_r
                 self.sigma2_e_ = float(s2e_r)
         elif self.mode == 'glmm':
-            s2b_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs)
+            s2b_r, _ = glmm_refit_variances(z_list, qs, y, f_tr, sig2bs, family=self.family)
             refit = dict(zip(self.group_names_, s2b_r.tolist()))
             if self.refit_variances:
                 sig2bs = s2b_r
@@ -352,7 +363,7 @@ class LMMNN(BaseEstimator):
         if self.mode == 'spatial':
             self._fit_spatial_blup(codes[:, 0], y - f_tr, dist_matrix, sig2bs)
         elif self.mode == 'glmm':
-            b_hat = glmm_conditional_modes([codes[:, k] for k in range(codes.shape[1])], qs, y, f_tr, sig2bs)
+            b_hat = glmm_conditional_modes(z_list, qs, y, f_tr, sig2bs, family=self.family)
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
         else:
             X_df = pd.DataFrame({'z%d' % k: codes[:, k] for k in range(codes.shape[1])})
@@ -423,13 +434,14 @@ class LMMNN(BaseEstimator):
         return out
 
     def predict(self, X, groups=None, time=None, coords=None, include_random_effects=True):
-        """Predict f(X) + Z b_hat (for 'glmm': the probability that y = 1)."""
+        """Predict f(X) + Z b_hat; for 'glmm', on the response scale (the
+        probability that y = 1 for 'binomial', the mean count for 'poisson')."""
         X = self._check_X(X)
         eta = self._f(X)
         if include_random_effects:
             eta = eta + self.predict_random_effects(X, groups=groups, time=time, coords=coords)
         if self.mode == 'glmm':
-            return 1.0 / (1.0 + np.exp(-eta))
+            return np.exp(eta) if self.family == 'poisson' else 1.0 / (1.0 + np.exp(-eta))
         return eta
 
     @property

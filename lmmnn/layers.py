@@ -93,9 +93,25 @@ def _clip_min(min_value):
     return _Clip(min_value)
 
 
-def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.float32):
-    """Laplace approximation to the negative log-likelihood of a logistic GLMM
-    with one or more (possibly crossed) random intercepts, for one minibatch.
+def _binomial_W(eta):
+    p = tf.sigmoid(eta)
+    return p * (1 - p)
+
+
+# GLMM families with their canonical link: mean, W = -d^2 loglik / d eta^2, and
+# the log-likelihood including constants (as lme4 reports it)
+GLMM_FAMILIES = {
+    'binomial': dict(mean=tf.sigmoid, W=_binomial_W,
+                     loglik=lambda y, eta: y * eta - tf.math.softplus(eta)),
+    'poisson': dict(mean=tf.exp, W=tf.exp,
+                    loglik=lambda y, eta: y * eta - tf.exp(eta) - tf.math.lgamma(y + 1)),
+}
+
+
+def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.float32, family='binomial'):
+    """Laplace approximation to the negative log-likelihood of a GLMM (family
+    'binomial' with logit link, or 'poisson' with log link) with one or more
+    (possibly crossed) random intercepts, for one minibatch.
 
     eta = y_pred + sum_k Z_k b_k, b_k ~ N(0, sig2bs[k] I). The random part
     a = Z b ~ N(0, Sigma), Sigma = sum_k sig2bs[k] Z_k Z_k', is integrated out
@@ -117,25 +133,37 @@ def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.flo
         Sigma += tf.cast(sig2bs[k], dtype) * same
     eye = tf.eye(n, dtype=dtype)
 
+    fam = GLMM_FAMILIES[family]
+
     def factor(a):
-        p = tf.sigmoid(f + a)
-        W = p * (1 - p)
+        p = fam['mean'](f + a)
+        W = fam['W'](f + a)
         sW = tf.sqrt(W)
         L = tf.linalg.cholesky(eye + sW[:, None] * Sigma * sW[None, :])
         return p, W, sW, L
 
     a = tf.zeros([n], dtype)
     alpha = tf.zeros([n], dtype)
+    damp = family != 'binomial'
     for _ in range(n_iter):
         p, W, sW, L = factor(a)
         b = W * a + (y - p)
         v = tf.linalg.triangular_solve(L, (sW * tf.linalg.matvec(Sigma, b))[:, None], lower=True)
-        alpha = b - sW * tf.reshape(tf.linalg.triangular_solve(L, v, lower=True, adjoint=True), [-1])
+        alpha_new = b - sW * tf.reshape(tf.linalg.triangular_solve(L, v, lower=True, adjoint=True), [-1])
+        if damp:
+            # unbounded means (log link): a full Newton step from a poor start can
+            # overflow exp(eta); cap the move in eta at 1 per iteration. The fixed
+            # point is unchanged and a = Sigma alpha holds throughout.
+            a_new = tf.linalg.matvec(Sigma, alpha_new)
+            t = tf.minimum(tf.constant(1.0, dtype), 1.0 / (tf.reduce_max(tf.abs(a_new - a)) + 1e-12))
+            alpha = alpha + t * (alpha_new - alpha)
+        else:
+            alpha = alpha_new
         a = tf.linalg.matvec(Sigma, alpha)
     _, _, _, L = factor(a)
     eta = f + a
     nll = (0.5 * tf.reduce_sum(alpha * a)
-           - tf.reduce_sum(y * eta - tf.math.softplus(eta))
+           - tf.reduce_sum(fam['loglik'](y, eta))
            + tf.reduce_sum(tf.math.log(tf.linalg.diag_part(L))))
     return tf.cast(nll, out_dtype)
 
@@ -150,15 +178,20 @@ class NLL(Layer):
     """
 
     def __init__(self, mode, sig2e, sig2bs, rhos=[], weibull_init=[], est_cors=[],
-                 Z_non_linear=False, dist_matrix=None, glmm_method='quadrature', **kwargs):
+                 Z_non_linear=False, dist_matrix=None, family='binomial', glmm_method='quadrature',
+                 **kwargs):
         super().__init__(**kwargs)
         self.mode = mode
+        if family not in GLMM_FAMILIES:
+            raise ValueError("family must be one of %s" % (tuple(GLMM_FAMILIES),))
         if glmm_method not in ('quadrature', 'laplace'):
             raise ValueError("glmm_method must be 'quadrature' or 'laplace'")
-        # 'glmm' with one random intercept. 'quadrature': the paper's fixed 5-point
-        # Gauss-Hermite rule (inaccurate once clusters are large: the posterior of
-        # b_i is narrower than the grid). 'laplace': the Laplace approximation, as
-        # for several crossed random intercepts (the LMMNN estimator uses this).
+        self.family = family
+        # 'glmm', logistic, one random intercept. 'quadrature': the paper's fixed
+        # 5-point Gauss-Hermite rule (inaccurate once clusters are large: the
+        # posterior of b_i is narrower than the grid). 'laplace': the Laplace
+        # approximation, as for several crossed random intercepts or the Poisson
+        # family (the LMMNN estimator uses this).
         self.glmm_method = glmm_method
         self.Z_non_linear = Z_non_linear
         self.est_cors = list(est_cors)
@@ -268,12 +301,13 @@ class NLL(Layer):
         return 0.5 * tf.cast(N, tf.float32) * np.log(2 * np.pi) + 0.5 * loss1 + 0.5 * loss2
 
     def custom_loss_glm(self, y_true, y_pred, Z_idxs):
-        """Logistic random-intercept NLL. One random intercept: Gauss-Hermite
-        quadrature per cluster in the minibatch, in log space with segment sums,
-        unless glmm_method='laplace'. Several crossed random intercepts: Laplace
-        approximation."""
-        if len(Z_idxs) > 1 or self.glmm_method == 'laplace':
-            return glmm_laplace_nll(y_true, y_pred, Z_idxs, self.sig2bs, self.laplace_iters)
+        """GLMM random-intercept NLL. Logistic with one random intercept:
+        Gauss-Hermite quadrature per cluster in the minibatch (as in the paper),
+        in log space with segment sums, unless glmm_method='laplace'. Several
+        crossed random intercepts, or the Poisson family: Laplace approximation."""
+        if len(Z_idxs) > 1 or self.family != 'binomial' or self.glmm_method == 'laplace':
+            return glmm_laplace_nll(y_true, y_pred, Z_idxs, self.sig2bs, self.laplace_iters,
+                                    family=self.family)
         Z_idx = tf.reshape(tf.cast(Z_idxs[0], tf.int64), [-1])
         seg = Z_idx - tf.reduce_min(Z_idx)
         n_seg = tf.cast(tf.reduce_max(seg) + 1, tf.int32)
