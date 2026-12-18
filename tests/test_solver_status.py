@@ -69,3 +69,43 @@ def test_estimator_warns_on_failed_refit(monkeypatch):
     with pytest.warns(RuntimeWarning, match='ABNORMAL'):
         m = LMMNN(hidden_units=(4,), epochs=2, patience=None, validation_split=0, random_state=0).fit(X, y, groups=G)
     assert m.converged_['refit'] is False
+
+
+class _Res:
+    def __init__(self, x, fun, success, message, jac):
+        self.x, self.fun, self.success, self.message = np.asarray(x, float), fun, success, message
+        self.jac = np.asarray(jac, float)
+
+
+def _fake_minimize(results):
+    it = iter(results)
+    return lambda *a, **k: next(it)
+
+
+def _refit_with(monkeypatch, results):
+    import scipy.optimize
+    monkeypatch.setattr(scipy.optimize, 'minimize', _fake_minimize(results))
+    info = {}
+    cbh.lmm_refit_variances([np.arange(20) % 4], [4], np.zeros(20), np.zeros(20), 1.0, [1.0], info=info)
+    return info
+
+
+def test_refit_status_comes_from_the_kept_result(monkeypatch):
+    # failed first run kept (lower NLL); successful restart discarded (higher NLL)
+    info = _refit_with(monkeypatch, [_Res([0., 0.], 1000.0, False, 'ABNORMAL', [0.5, 0.5]),
+                                     _Res([0.1, 0.1], 1001.0, True, 'ok', [0., 0.])])
+    assert info['refit_success'] is False
+    assert 'ABNORMAL' in info['refit_message']
+
+
+def test_refit_gradient_tolerance_ignores_nll_scale(monkeypatch):
+    # projected gradient 0.005 is not stationary, however large the NLL
+    info = _refit_with(monkeypatch, [_Res([0., 0.], 1000.0, False, 'ABNORMAL', [0.005, 0.]),
+                                     _Res([0., 0.], 1000.0, False, 'ABNORMAL', [0.005, 0.])])
+    assert info['refit_success'] is False
+
+
+def test_refit_accepts_a_stationary_abnormal_stop(monkeypatch):
+    info = _refit_with(monkeypatch, [_Res([0., 0.], 1000.0, False, 'ABNORMAL', [1e-6, 0.]),
+                                     _Res([0., 0.], 1000.0, False, 'ABNORMAL', [1e-6, 0.])])
+    assert info['refit_success'] is True
