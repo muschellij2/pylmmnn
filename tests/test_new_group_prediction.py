@@ -133,9 +133,9 @@ def test_glmm_posterior_var_matches_dense_laplace(family):
     y = rng.binomial(1, 1 / (1 + np.exp(-eta))) if family == 'binomial' else rng.poisson(np.exp(eta))
     b = glmm_conditional_modes(Z, qs, y, f, s2b, family=family)
     Zd = _dense_Z(Z, qs)
-    W = GLMM_FAMILIES[family]['W'](f + Zd @ b)
+    W = GLMM_FAMILIES[family]['W'](y, f + Zd @ b, None)
     ref = np.diag(np.linalg.inv(Zd.T @ (W[:, None] * Zd) + np.diag(1 / np.repeat(s2b, qs))))
-    np.testing.assert_allclose(glmm_posterior_var(Z, qs, f, s2b, b, family=family), ref, rtol=1e-10)
+    np.testing.assert_allclose(glmm_posterior_var(Z, qs, y, f, s2b, b, family=family), ref, rtol=1e-10)
 
 
 @pytest.mark.parametrize('case', LME4, ids=[c['id'] for c in LME4])
@@ -155,7 +155,7 @@ def test_posterior_var_matches_lme4_condvar(case):
     else:
         b = glmm_conditional_modes(Z, qs, y, f, s2b, family=case['family'])
         np.testing.assert_allclose(b, b_ref, rtol=1e-5, atol=1e-7)
-        pv = glmm_posterior_var(Z, qs, f, s2b, b, family=case['family'])
+        pv = glmm_posterior_var(Z, qs, y, f, s2b, b, family=case['family'])
         rtol = 1e-5
     np.testing.assert_allclose(pv, pv_ref, rtol=rtol)
 
@@ -230,7 +230,7 @@ def test_glmm_random_effects_var_and_return_std(glmm_fit):
     s2b = np.array([m.sigma2_b_['a'], m.sigma2_b_['b']])
     b = np.r_[m.random_effects_['a'].to_numpy(), m.random_effects_['b'].to_numpy()]
     Zd = _dense_Z(Z, qs)
-    W = GLMM_FAMILIES[m.family]['W'](_link_f(m, X) + Zd @ b)
+    W = GLMM_FAMILIES[m.family]['W'](np.asarray(y, float), _link_f(m, X) + Zd @ b, None)
     ref = np.diag(np.linalg.inv(Zd.T @ (W[:, None] * Zd) + np.diag(1 / np.repeat(s2b, qs))))
     pv = m.random_effects_var_
     assert set(pv) == {'a', 'b'} and pv['a'].index.equals(m.random_effects_['a'].index)

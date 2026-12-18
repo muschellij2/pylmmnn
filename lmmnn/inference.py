@@ -15,7 +15,7 @@ import numpy as np
 from scipy import sparse
 from scipy.stats import norm
 
-from lmmnn.calc_b_hat import _crossed_design, _glmm_laplace_nll_full, _lmm_nll_full
+from lmmnn.calc_b_hat import _crossed_design, _family, _glmm_laplace_nll_full, _lmm_nll_full
 
 # latent-scale residual variance of the logistic distribution (binomial, logit link)
 LOGISTIC_VARIANCE = np.pi ** 2 / 3
@@ -74,20 +74,38 @@ def lmm_variance_cov(Z_idxs, qs, r, sig2e, sig2bs, min_sig2=1e-6, h=1e-4):
                     free, h)
 
 
-def glmm_variance_cov(Z_idxs, qs, y, f, sig2bs, family='binomial', min_sig2=1e-6, h=1e-3):
+def glmm_variance_cov(Z_idxs, qs, y, f, sig2bs, family='binomial', min_sig2=1e-6, h=1e-3, theta=None,
+                      min_theta=1e-3, max_theta=1e6):
     """Covariance of (log sig2b_1, ...) from the observed information of the full-data
-    Laplace likelihood (lme4::glmer(nAGQ = 1)) with f as an offset."""
+    Laplace likelihood (lme4::glmer(nAGQ = 1)) with f as an offset. For 'negbin' the
+    dispersion is included: the covariance of (log sig2b_1, ..., log theta); a theta
+    at one of its bounds is held fixed (NaN row and column)."""
     Z = _crossed_design(Z_idxs, qs)
     y, f, qs = np.asarray(y, np.float64), np.asarray(f, np.float64), np.asarray(qs)
-    theta = np.atleast_1d(np.asarray(sig2bs, np.float64))
-    free = theta > min_sig2 * (1 + 1e-6)
-    theta = np.maximum(theta, min_sig2)
-    _, b_hat = _glmm_laplace_nll_full(Z, y, f, np.repeat(theta, qs), family=family)
+    s2 = np.atleast_1d(np.asarray(sig2bs, np.float64))
+    K = s2.size
+    free = s2 > min_sig2 * (1 + 1e-6)
+    s2 = np.maximum(s2, min_sig2)
+    has_disp = _family(family)['n_disp'] > 0
+    if has_disp:
+        if theta is None:
+            raise ValueError("family %r needs the dispersion parameter theta" % family)
+        theta = float(theta)
+        free = np.r_[free, min_theta * (1 + 1e-6) < theta < max_theta * (1 - 1e-6)]
+        x0 = np.log(np.r_[s2, theta])
+    else:
+        x0 = np.log(s2)
+
+    def unpack(x):
+        return np.repeat(np.exp(x[:K]), qs), (np.exp(x[K]) if has_disp else None)
+    d0, disp0 = unpack(x0)
+    _, b_hat = _glmm_laplace_nll_full(Z, y, f, d0, family=family, disp=disp0)
 
     def fun(x):
         # warm start every evaluation at the modes of the refit: the steps are small
-        return _glmm_laplace_nll_full(Z, y, f, np.repeat(np.exp(x), qs), b_hat, family=family)[0]
-    return _log_cov(fun, np.log(theta), free, h)
+        d, disp = unpack(x)
+        return _glmm_laplace_nll_full(Z, y, f, d, b_hat, family=family, disp=disp)[0]
+    return _log_cov(fun, x0, free, h)
 
 
 def variance_table(names, theta, log_cov, level=0.95):

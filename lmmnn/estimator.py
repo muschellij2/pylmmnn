@@ -483,7 +483,7 @@ class LMMNN(BaseEstimator):
         elif self.mode == 'glmm':
             b_hat = glmm_conditional_modes(z_list, qs, y, f_tr, sig2bs, family=self.family, info=info)
             self._set_random_effects(np.asarray(b_hat, dtype=np.float64).reshape(-1), qs)
-            self._set_posterior_var(lambda: glmm_posterior_var(z_list, qs, f_tr, sig2bs, b_hat,
+            self._set_posterior_var(lambda: glmm_posterior_var(z_list, qs, y, f_tr, sig2bs, b_hat,
                                                                 family=self.family), qs)
         else:
             X_df = pd.DataFrame({'z%d' % k: codes[:, k] for k in range(codes.shape[1])})
