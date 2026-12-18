@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from scipy.special import expit, gammaln, log_ndtr, ndtr
+from scipy.special import betaln, expit, gammaln, log_ndtr, ndtr
 import scipy.sparse.linalg  # noqa: F401  (sparse.linalg)
 
 from tensorflow.keras import Model
@@ -50,6 +50,30 @@ def _probit_W(y, eta, disp):
     return lam * (lam + se)
 
 
+def _lgamma_ratio(y, theta):
+    """log Gamma(y + theta) - log Gamma(theta), accurate for large theta (y >= 0)."""
+    y = np.asarray(y, dtype=np.float64)
+    pos = y > 0
+    yp = np.where(pos, y, 1.0)
+    return np.where(pos, gammaln(yp) - betaln(yp, theta), 0.0)
+
+
+def _negbin_loglik(y, eta, theta):
+    log_theta = np.log(theta)
+    sp = np.logaddexp(0, eta - log_theta)  # log((theta + mu) / theta)
+    return _lgamma_ratio(y, theta) - gammaln(y + 1) - (theta + y) * sp + y * (eta - log_theta)
+
+
+def _negbin_grad(y, eta, theta):
+    r = _sigmoid(eta - np.log(theta))  # mu / (theta + mu)
+    return y - (y + theta) * r
+
+
+def _negbin_W(y, eta, theta):
+    r = _sigmoid(eta - np.log(theta))
+    return (y + theta) * r * (1 - r)
+
+
 # GLMM families: log-likelihood loglik(y, eta, disp) including constants (as lme4 /
 # glmmTMB report it), grad = d loglik / d eta, the observed information
 # W(y, eta, disp) = -d^2 loglik / d eta^2 (exact Laplace; equal to the expected
@@ -67,6 +91,7 @@ GLMM_FAMILIES = {
     'binomial_probit': dict(loglik=lambda y, eta, disp: _probit_parts(y, eta)[3],
                             grad=lambda y, eta, disp: (lambda p: p[0] * p[2])(_probit_parts(y, eta)),
                             mean=ndtr, W=_probit_W, n_disp=0),
+    'negbin': dict(loglik=_negbin_loglik, grad=_negbin_grad, mean=np.exp, W=_negbin_W, n_disp=1),
 }
 
 
@@ -240,14 +265,14 @@ def glmm_posterior_var(Z_idxs, qs, y, f, sig2bs, b, family='binomial', theta=Non
 
 def glmm_marginal_mean(eta, var, family='binomial', n_nodes=30):
     """Mean of g^-1(eta + u) with u ~ N(0, var) elementwise: the population mean
-    for rows whose random effects are unknown (unseen levels). Poisson (log link):
+    for rows whose random effects are unknown (unseen levels). Poisson and negbin (log link):
     exp(eta + var / 2). Probit: Phi(eta / sqrt(1 + var)). Binomial (logit): Gauss-Hermite quadrature with
     ``n_nodes`` nodes (relative error below 1e-6 for var <= 4). Rows with var = 0
     get g^-1(eta)."""
     fam = _family(family)
     eta = np.asarray(eta, dtype=np.float64)
     var = np.broadcast_to(np.asarray(var, dtype=np.float64), eta.shape)
-    if family == 'poisson':
+    if family in ('poisson', 'negbin'):
         return np.exp(eta + var / 2)
     if family == 'binomial_probit':
         return ndtr(eta / np.sqrt(1 + var))
