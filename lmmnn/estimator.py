@@ -23,6 +23,15 @@ from lmmnn.utils import get_dummies
 MODES = ('intercepts', 'slopes', 'spatial', 'glmm')
 
 
+class LMMNNWarning(RuntimeWarning):
+    """Warnings about an LMMNN fit: an SGD variance at its lower bound, a solver
+    that did not converge, or SGD variances far from the full-data refit.
+
+    A subclass of ``RuntimeWarning``, so existing ``RuntimeWarning`` filters still
+    apply; filter on this class to separate these from other libraries' warnings
+    (their ``filename`` points at the caller, not at lmmnn)."""
+
+
 def _as_2d_frame(a, prefix):
     if isinstance(a, pd.Series):
         return a.to_frame(name=a.name if a.name is not None else prefix + '0')
@@ -172,12 +181,14 @@ class LMMNN(BaseEstimator):
         ``refit_variances=True``; None otherwise). ``variance_summary()`` turns it
         into standard errors and Wald intervals for the variances and ICCs.
     converged_ : dict
-        Solver status after fitting: ``'refit'`` (the full-data variance refit
-        reported success), ``'random_effects'`` (conditional modes converged;
-        the BLUP solve succeeded, with a direct solve if conjugate gradients
-        failed) and ``'laplace_loss'`` ('glmm': the minibatch Laplace modes had
-        converged at the fitted parameters). Only the entries that apply are
-        present; ``solver_info_`` holds the details. A warning is raised for
+        Solver status after fitting: ``'random_effects'`` (always present:
+        conditional modes converged; or the BLUP was exact, whether closed
+        form, a dense solve, or conjugate gradients with a direct solve if they
+        failed), ``'refit'`` ('intercepts' and 'glmm': the full-data variance
+        refit reported success) and ``'laplace_loss'`` ('glmm': the minibatch
+        Laplace modes had converged at the fitted parameters).
+        ``solver_info_`` holds the details, including
+        ``'random_effects_method'``. A warning (``LMMNNWarning``) is raised for
         any failure.
     laplace_max_step_ : float ('glmm' mode)
         Largest change in the Laplace mode over the last Newton step of the
@@ -320,7 +331,7 @@ class LMMNN(BaseEstimator):
                 "The Laplace mode of the training loss had not converged within %d Newton steps "
                 "for some minibatches at the fitted parameters (largest last step %.3g). The "
                 "variance refit and random effects use separate, checked full-data solvers."
-                % (layer.laplace_iters, self.laplace_max_step_), RuntimeWarning, stacklevel=3)
+                % (layer.laplace_iters, self.laplace_max_step_), LMMNNWarning, stacklevel=3)
 
     def _dropout_list(self):
         if self.dropout is None:
@@ -436,10 +447,10 @@ class LMMNN(BaseEstimator):
             at_floor.append('residual')
         if at_floor:
             warnings.warn(
-                "Variance(s) %s learnt by SGD reached the lower bound (1e-18): an estimate of "
-                "zero, reported as such%s." % (at_floor, '; the full-data refit re-estimates them'
+                "Variance(s) %s learnt by SGD fell to 1e-10 or below (the lower bound is 1e-18): "
+                "an estimate of zero, reported as such%s." % (at_floor, '; the full-data refit re-estimates them'
                                                  if self.mode in ('intercepts', 'glmm') and self.refit_variances
-                                                 else ''), RuntimeWarning, stacklevel=2)
+                                                 else ''), LMMNNWarning, stacklevel=2)
         sig2bs = np.asarray(sig2bs, dtype=np.float64)
         self.sigma2_e_ = None if sig2e is None else float(sig2e)
         self.rho_ = {}
@@ -484,7 +495,7 @@ class LMMNN(BaseEstimator):
                         "The negative binomial dispersion theta reached %.3g (refit upper bound 1e6): "
                         "no overdispersion is detected beyond the random effects, and the model is "
                         "practically Poisson; family='poisson' gives the same fit." % theta_r,
-                        RuntimeWarning, stacklevel=2)
+                        LMMNNWarning, stacklevel=2)
             if self.refit_variances:
                 sig2bs = s2b_r
                 if theta is not None:
@@ -510,7 +521,7 @@ class LMMNN(BaseEstimator):
                         "(relative gap %.0f%%). Use refit_variances=True, or train longer with a "
                         "larger learning rate." % (worst, sgd[worst], refit[worst],
                                                     100 * self.variance_gap_[worst]),
-                        RuntimeWarning, stacklevel=2)
+                        LMMNNWarning, stacklevel=2)
         self.random_effects_var_ = None
         if self.mode == 'spatial':
             self._fit_spatial_blup(codes[:, 0], y - f_tr, dist_matrix, sig2bs)
@@ -549,11 +560,11 @@ class LMMNN(BaseEstimator):
         except Exception as e:  # noqa: BLE001  (inference must not break a fit)
             cov, ok = np.full((len(names), len(names)), np.nan), False
             warnings.warn("Could not compute standard errors for the variance components (%r)." % (e,),
-                          RuntimeWarning, stacklevel=3)
+                          LMMNNWarning, stacklevel=3)
         else:
             if not ok:
                 warnings.warn("The information matrix of the variance refit is not positive definite; "
-                              "standard errors are not available.", RuntimeWarning, stacklevel=3)
+                              "standard errors are not available.", LMMNNWarning, stacklevel=3)
         self.variance_cov_ = pd.DataFrame(cov, index=names, columns=names)
 
     def variance_summary(self, level=0.95):
@@ -606,20 +617,31 @@ class LMMNN(BaseEstimator):
             conv['refit'] = info['refit_success']
         if 'modes_converged' in info:
             conv['random_effects'] = info['modes_converged']
-        if 'blup_cg_info' in info:
-            # a CG failure is followed by an exact sparse solve, so the BLUP is still right
+        # how the random effects were computed; every mode records their status
+        if self.mode == 'glmm':
+            method = 'newton'
+        elif self.mode == 'spatial':
+            method = 'dense_direct'
+        elif 'blup_cg_info' in info:
+            method = 'conjugate_gradient' + ('+sparse_direct' if info.get('blup_direct_fallback') else '')
+        else:
+            method = 'closed_form'
+        self.solver_info_['random_effects_method'] = method
+        if method != 'newton':
+            # closed form, dense solve, or CG (whose failure is followed by an exact
+            # sparse solve): the BLUP is exact
             conv['random_effects'] = True
         self.converged_ = conv
         if info.get('refit_success') is False:
             warnings.warn("The full-data variance refit did not report convergence (%s); the "
                           "variance estimates may be inaccurate." % info.get('refit_message'),
-                          RuntimeWarning, stacklevel=3)
+                          LMMNNWarning, stacklevel=3)
         if info.get('modes_converged') is False:
             warnings.warn("The conditional modes of the random effects did not converge in %d "
-                          "Newton steps." % info.get('modes_iterations', 0), RuntimeWarning, stacklevel=3)
+                          "Newton steps." % info.get('modes_iterations', 0), LMMNNWarning, stacklevel=3)
         if info.get('blup_direct_fallback'):
             warnings.warn("Conjugate gradients did not converge for the BLUP (flag %d); used a "
-                          "sparse direct solve instead." % info['blup_cg_info'], RuntimeWarning, stacklevel=3)
+                          "sparse direct solve instead." % info['blup_cg_info'], LMMNNWarning, stacklevel=3)
 
     def _fit_spatial_blup(self, loc_idx, resid, dist_matrix, sig2bs):
         n = resid.shape[0]
@@ -648,7 +670,7 @@ class LMMNN(BaseEstimator):
             self.random_effects_var_ = self._per_factor(compute(), qs)
         except Exception as e:  # noqa: BLE001  (posterior variances must not break a fit)
             warnings.warn("Could not compute posterior variances of the random effects (%r)." % (e,),
-                          RuntimeWarning, stacklevel=3)
+                          LMMNNWarning, stacklevel=3)
 
     def _per_factor(self, values, qs):
         """Split a stacked vector [factor 0 (qs[0]), factor 1, ...] into a Series per
