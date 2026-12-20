@@ -129,7 +129,12 @@ class LMMNN(BaseEstimator):
         improving, so with ``restore_best_weights`` the restored network may be
         undertrained. In both cases the post-fit variance refit and the random
         effects use all rows, including the validation rows (their residuals
-        are out of sample for f).
+        are out of sample for f). With crossed factors only the first grouping
+        factor is protected by 'within_groups': a level of another factor can
+        end up with all its rows in validation. If no validation rows remain
+        (e.g. every group of the first factor is a singleton) while
+        ``validation_split > 0``, an ``LMMNNWarning`` is raised and early
+        stopping monitors the training loss.
     restore_best_weights : bool
         With early stopping, return the weights (network and variance
         components) from the epoch with the best monitored loss rather than
@@ -192,8 +197,9 @@ class LMMNN(BaseEstimator):
         any failure.
     laplace_max_step_ : float ('glmm' mode)
         Largest change in the Laplace mode over the last Newton step of the
-        minibatch loss, re-evaluated at the fitted f and variances; a warning
-        is raised above 1e-6.
+        minibatch loss, re-evaluated at the fitted f and variances on the
+        training (non-validation) rows in the same batches training used; a
+        warning is raised above 1e-6.
     validation_index_ : row indices (into the ``X`` passed to ``fit``) of the
         validation rows; empty when ``validation_split`` is 0
     rho_ : dict of estimated correlations ('slopes' mode)
@@ -388,6 +394,12 @@ class LMMNN(BaseEstimator):
         if t is not None:
             t = t[order]
         val = self._validation_mask(codes[:, 0])
+        if self.validation_split and not val.any():
+            warnings.warn(
+                "validation_split=%g left no validation rows (validation_strategy=%r; e.g. every "
+                "group of the first grouping factor is a singleton, or there is only one group), "
+                "so early stopping uses the training loss." % (self.validation_split,
+                                                              self.validation_strategy), LMMNNWarning, stacklevel=2)
 
         # network
         p = X.shape[1]
@@ -468,7 +480,9 @@ class LMMNN(BaseEstimator):
         # full-data variance refit with f fixed, then the BLUP of the random effects
         f_tr = self._f(X)
         if self.mode == 'glmm':
-            self._check_laplace_convergence(model.get_layer('nll'), f_tr, y, codes, sig2bs)
+            # the rows, order and batch boundaries training used
+            self._check_laplace_convergence(model.get_layer('nll'), f_tr[~val], y[~val],
+                                            codes[~val], sig2bs)
         self.sigma2_e_minibatch_ = self.sigma2_e_
         self.sigma2_b_minibatch_ = dict(self.sigma2_b_)
         self.variance_gap_ = {}

@@ -340,8 +340,10 @@ def glmm_refit_variances(Z_idxs, qs, y, f, sig2bs_init, min_sig2=1e-6, max_sig2=
     """Re-estimate (crossed) GLMM random-intercept variances after training:
     holding the network output f fixed as an offset, maximise the full-data
     Laplace likelihood over the variances (what lme4::glmer(nAGQ = 1) does with
-    f as an offset). The minibatch loss alone biases these downward when levels
-    are spread thinly across batches.
+    f as an offset). The minibatch loss alone gives biased estimates (each
+    batch sees only the members of a group that fall in it, which matters when
+    levels are spread thinly across batches; the direction depends on the batch
+    composition), so the variances are re-estimated on the full data.
 
     Families without a dispersion parameter: optimises log-variances with
     bounded Nelder-Mead from sig2bs_init and returns (sig2bs, nll).

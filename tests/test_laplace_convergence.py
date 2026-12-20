@@ -56,3 +56,29 @@ def test_estimator_records_and_warns_on_nonconvergence():
         m._check_laplace_convergence(types.SimpleNamespace(laplace_iters=1), f2, y2,
                                      z2.reshape(-1, 1), [s2])
     assert m.laplace_max_step_ > 1e-6
+
+
+def test_convergence_check_uses_training_rows_and_batches(monkeypatch):
+    # the post-fit check must see exactly the rows (and order) training fitted on,
+    # so its batch boundaries match training's
+    rng = np.random.default_rng(5)
+    g = np.repeat(np.arange(15), 8)
+    X = rng.normal(size=(120, 2))
+    y = (rng.random(120) < 1 / (1 + np.exp(-(X[:, 0] + rng.normal(0, 1, 15)[g])))).astype(float)
+    seen = {}
+    orig = LMMNN._check_laplace_convergence
+
+    def spy(self, layer, f, y_, codes, sig2bs, **kw):
+        seen.update(f=np.asarray(f), y=np.asarray(y_), codes=np.asarray(codes))
+        return orig(self, layer, f, y_, codes, sig2bs, **kw)
+    monkeypatch.setattr(LMMNN, '_check_laplace_convergence', spy)
+    m = LMMNN('glmm', hidden_units=(4,), epochs=2, patience=None, validation_split=0.25,
+              batch_size=32, random_state=0).fit(X, y, groups=g)
+    n_val = len(m.validation_index_)
+    assert n_val > 0
+    assert len(seen['y']) == len(seen['f']) == seen['codes'].shape[0] == 120 - n_val
+    # the training rows in the sorted order fit used: drop validation rows, sort by group
+    train = np.setdiff1d(np.arange(120), m.validation_index_)
+    train = train[np.argsort(g[train], kind='stable')]
+    np.testing.assert_array_equal(seen['y'], y[train])
+    np.testing.assert_allclose(seen['f'], m._f(X[train]), rtol=1e-5, atol=1e-6)
