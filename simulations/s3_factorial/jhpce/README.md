@@ -13,9 +13,9 @@ only on (cell, replicate). The base cell `grid_m4_q100` reproduces
 Wald fit and the same first 40 bootstrap refits), so the B = 200 run extends it.
 
 ```bash
-# 1. copy the repo (main 44c7ccf or later)
-rsync -a --exclude 'simulations/*/results*' --exclude '*.egg-info' \
-    ~/Dropbox/Packages/pylmmnn/ <user>@jhpce01.jhsph.edu:~/pylmmnn/
+# 1. clone the repo on JHPCE (main 44c7ccf or later; a local checkout on an
+#    older branch lacks variance_summary and LMMNNWarning, so don't rsync one)
+git clone https://github.com/muschellij2/pylmmnn.git ~/pylmmnn
 
 # 2. on JHPCE, once
 cd ~/pylmmnn && srun --pty --mem=8G bash
@@ -34,6 +34,9 @@ sbatch simulations/s3_factorial/jhpce/s3_factorial.sbatch
 sbatch simulations/s3_factorial/jhpce/gpboost.sbatch     # or run locally: ~1 core-hour
 squeue --me
 grep -l FAILED logs/s2_*.out logs/s3_*.out
+# a task stuck on a slow node: cancel it and resubmit the same index elsewhere
+# (finished datasets are kept and skipped), e.g.
+#   scancel <jobid>_26; sbatch --array=26 --exclude=<node> <script>
 
 # 5. bring results back and summarise
 rsync -a <user>@jhpce01.jhsph.edu:~/pylmmnn/simulations/s3_factorial/results/ \
