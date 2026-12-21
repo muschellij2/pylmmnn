@@ -2,7 +2,8 @@
 
 Interval methods: wald, oracle, split, crossfit (LMMNN, Wald on an offset refit);
 gpboost, linear (GPBoost, Gaussian cells); and from the retraining bootstraps
-(boot: parametric, cboot: cluster) the basic, bias-corrected normal and percentile
+(boot: parametric, cboot: cluster; pkgboot: the package's parametric bootstrap_variances,
+from package_check.py) the basic, bias-corrected normal and percentile
 intervals, formed on the log scale (variances, theta) or logit scale (ICCs) and mapped
 back. Target: the attainable value where one is defined (actigraphy), else the
 generating value.
@@ -16,7 +17,7 @@ from scipy.stats import norm
 HERE = os.path.dirname(os.path.abspath(__file__))
 Z = norm.ppf(0.975)
 WALD = ('oracle', 'wald', 'split', 'crossfit', 'gpboost', 'linear')
-BOOT = ('boot', 'cboot')
+BOOT = ('boot', 'cboot', 'pkgboot', 'pkgboot_warm')  # pkg*: LMMNN.bootstrap_variances (package_check.py)
 
 
 def g(x, icc):
@@ -74,7 +75,7 @@ def main(res=os.path.join(HERE, 'results'), gres=os.path.join(HERE, 'results_gpb
     data, gdata = load(res), load(gres) if os.path.isdir(gres) else {}
     lines = ['# S2 / S3: interval coverage for variance components and ICCs, f learned', '',
              'Nominal 95%. cover = coverage of the target (Monte Carlo SE in parentheses); '
-             'est = mean estimate (bootstrap bias-corrected for *_bcnorm); width = mean width. '
+             'est = mean estimate (bootstrap bias-corrected for *_bcnorm); width = median width (a few near-zero variance estimates make mean widths explode). '
              'Bootstrap intervals on the log / logit scale.', '']
     key_rows = []
     for cell in sorted(data):
@@ -99,7 +100,7 @@ def main(res=os.path.join(HERE, 'results'), gres=os.path.join(HERE, 'results_gpb
                 c = np.mean((v[ok, 1] <= t) & (t <= v[ok, 2]))
                 mc = np.sqrt(c * (1 - c) / ok.sum())
                 lines.append('| %s | %.3f | %s | %d | %.3f | %.2f (%.2f) | %.3f |' % (
-                    k, t, m, ok.sum(), np.nanmean(v[:, 0]), c, mc, np.mean(v[ok, 2] - v[ok, 1])))
+                    k, t, m, ok.sum(), np.nanmean(v[:, 0]), c, mc, np.median(v[ok, 2] - v[ok, 1])))
                 key_rows.append((cell, k, m, c, ok.sum()))
         secs = [r.get('seconds', np.nan) for r in reps.values()]
         lines += ['', 'seconds per dataset: median %.0f' % np.nanmedian(secs), '']

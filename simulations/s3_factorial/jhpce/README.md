@@ -44,20 +44,38 @@ rsync -a <user>@jhpce01.jhsph.edu:~/pylmmnn/simulations/s3_factorial/results/ \
 python simulations/s3_factorial/analyze.py
 ```
 
-## Cost (rough; the pilot replaces these numbers)
+## Cost (from the pilot: 2 datasets per cell, B = 50)
 
-A network fit took about 6.5 core-seconds at n = 400-2000 in the local S2 run
-(120 datasets x 46 fits in 2.5 h on 4 cores). Fit time grows with n, so the
-largest grid cells (m = 30, q = 300, n = 9000) are the uncertain part.
+The pilot finished 58 of 58 datasets with no failures; peak memory 2.3 GB. Early
+stopping keeps fits short even at n = 9000: `grid_m30_q300` took 8-10 min per
+dataset at B = 50. The slowest cells are `dist_t5` and `dist_skewb` (two
+bootstraps), about 20 min per dataset.
 
-| Run | Datasets | Fits per dataset | Core-hours |
-|---|---|---|---|
-| S2 remedy | 3 x 200 | 1 + 1 + 5 + 200 | about 250 |
-| S3 cheap methods only | 11 x 200 | 1 + 1 + 5 | about 25 |
-| S3 core grid with bootstrap | 11 x 200 | 1 + 1 + 5 + 50 | 500-1100 (n-dependent) |
-| S3 other bootstrap cells | 4 x 200 (2 with cluster bootstrap) | 57-107 | about 200 |
-| GPBoost comparators | 26 x 200 | 2 | about 1-3 |
+| Run | Datasets | Fits per dataset | Worst array task | Core-hours |
+|---|---|---|---|---|
+| S2 remedy (`s2_remedy.sbatch`, B = 200) | 3 x 200 | 1 + 1 + 5 + 200 | 38 min | about 350 |
+| S3 factorial (`s3_factorial.sbatch`, B = 100) | 26 x 200 | 7 (+ 100 or 200 bootstrap) | 2.0 h (shard of about 5) | about 1100 |
+| Package check (`package_check.sbatch`, B = 200, cold and warm) | 40 | 1 + 200 + 200 | about 50 min | about 30 |
+| GPBoost comparators | 26 x 200 | 2 | - | about 1-3 (run locally) |
 
-If the core grid is too costly, the first cut is the bootstrap in `grid_m30_q300`
-(drop `boot=True` for it in `design.py`; its Wald, splitting and cross-fit
-results still run), then B = 50 -> 30 with bias-corrected normal intervals only.
+Time limits are about 3 times the worst task, for slow nodes. S3 at B = 50 would
+cost about 600 core-hours, at B = 200 about 2100.
+
+## Package check
+
+`package_check.sbatch` runs the shipped `LMMNN.bootstrap_variances()` (pylmmnn main
+after PR #26) on S2's base cell, so the coverage reported for the package comes
+from the package, both trained from scratch and warm-started (`warm_start=True`). Submit it from a separate clone of main, not from the
+checkout S2 and S3 are running in (pulling there would change the code under
+running jobs):
+
+```bash
+git clone https://github.com/muschellij2/pylmmnn.git ~/pylmmnn-main
+cd ~/pylmmnn-main && mkdir -p logs
+sbatch simulations/s3_factorial/jhpce/package_check.sbatch
+python simulations/s3_factorial/analyze.py simulations/s3_factorial/results_pkgcheck
+```
+
+Compare its `pkgboot_*` and `pkgboot_warm_*` coverage with `boot_*` for `grid_m4_q100` in
+S2's summary. The tests of s2b = 0 (`simulations/re_test/jhpce/re_test.sbatch`) run from
+the same clone.

@@ -1,5 +1,5 @@
 # raw per-dataset results (archived separately); summaries are kept
-results*/*/
-results_pilot/
+**/results*/*/
+**/results_pilot/
 *.tmp
-results*/*.json
+**/results*/*.json
