@@ -75,7 +75,7 @@ def main(res=os.path.join(HERE, 'results'), gres=os.path.join(HERE, 'results_gpb
     data, gdata = load(res), load(gres) if os.path.isdir(gres) else {}
     lines = ['# S2 / S3: interval coverage for variance components and ICCs, f learned', '',
              'Nominal 95%. cover = coverage of the target (Monte Carlo SE in parentheses); '
-             'est = mean estimate (bootstrap bias-corrected for *_bcnorm); width = mean width. '
+             'est = mean estimate (bootstrap bias-corrected for *_bcnorm); width = median width (a few near-zero variance estimates make mean widths explode). '
              'Bootstrap intervals on the log / logit scale.', '']
     key_rows = []
     for cell in sorted(data):
@@ -100,7 +100,7 @@ def main(res=os.path.join(HERE, 'results'), gres=os.path.join(HERE, 'results_gpb
                 c = np.mean((v[ok, 1] <= t) & (t <= v[ok, 2]))
                 mc = np.sqrt(c * (1 - c) / ok.sum())
                 lines.append('| %s | %.3f | %s | %d | %.3f | %.2f (%.2f) | %.3f |' % (
-                    k, t, m, ok.sum(), np.nanmean(v[:, 0]), c, mc, np.mean(v[ok, 2] - v[ok, 1])))
+                    k, t, m, ok.sum(), np.nanmean(v[:, 0]), c, mc, np.median(v[ok, 2] - v[ok, 1])))
                 key_rows.append((cell, k, m, c, ok.sum()))
         secs = [r.get('seconds', np.nan) for r in reps.values()]
         lines += ['', 'seconds per dataset: median %.0f' % np.nanmedian(secs), '']
