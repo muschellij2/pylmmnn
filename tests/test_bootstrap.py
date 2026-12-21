@@ -149,3 +149,83 @@ def test_failed_refits_are_dropped_with_a_warning(monkeypatch):
     with pytest.warns(LMMNNWarning, match='1 of 3 bootstrap refits failed'):
         m.bootstrap_variances(X, y, G, B=3, random_state=0)
     assert m.bootstrap_info_['n_failed'] == 1 and m.bootstrap_draws_.iloc[1].isna().all()
+
+
+# ------------------------------------------------- warm start, n_jobs, random-effect test
+def test_warm_start_hook_starts_from_the_fitted_weights():
+    X, y, G = _data()
+    m = LMMNN(**KW).fit(X, y, groups=G)
+    w = LMMNN(**dict(KW, epochs=1, learning_rate=1e-12))
+    w._warm_start_weights = m.model_.get_weights()
+    w.fit(X, y, groups=G)
+    Xa = m._check_X(X)
+    np.testing.assert_allclose(w._f(Xa), m._f(Xa), atol=1e-5)
+
+
+def test_bootstrap_warm_start_runs_and_is_recorded():
+    X, y, G = _data()
+    m = LMMNN(**KW).fit(X, y, groups=G)
+    out = m.bootstrap_variances(X, y, G, B=5, warm_start=True, random_state=1)
+    assert m.bootstrap_info_['warm_start'] is True and m.bootstrap_info_['n_failed'] == 0
+    assert out['n_boot'].max() == 5
+
+
+def test_n_jobs_does_not_change_the_draws():
+    X, y, G = _data()
+    m = LMMNN(**KW).fit(X, y, groups=G)
+    m.bootstrap_variances(X, y, G, B=2, random_state=4, n_jobs=1)
+    d1 = m.bootstrap_draws_.copy()
+    m.bootstrap_variances(X, y, G, B=2, random_state=4, n_jobs=2)
+    pd.testing.assert_frame_equal(d1, m.bootstrap_draws_)
+    with pytest.raises(ValueError, match='n_jobs'):
+        m.bootstrap_variances(X, y, G, B=2, n_jobs=0)
+
+
+def test_random_effect_test_detects_a_group_effect():
+    X, y, G = _data()  # s2b = 0.64
+    m = LMMNN(**KW).fit(X, y, groups=G)
+    t = m.test_random_effect(X, y, G, B=9, random_state=0)
+    assert list(t.index) == ['statistic', 'p_value', 'p_value_chibar', 'n_boot', 'B']
+    assert t['statistic'] > 20 and t['p_value'] == pytest.approx(0.1) and t['p_value_chibar'] < 1e-5
+    info = m.random_effect_test_
+    assert info['factor'] == 'group0' and info['null_draws'].shape == (9,)
+    assert (info['null_draws'] < t['statistic']).all()
+
+
+def test_random_effect_test_under_the_null():
+    rng = np.random.default_rng(3)
+    n, q = 300, 20
+    X = rng.uniform(-1, 1, (n, 3))
+    G = np.arange(n) % q
+    y = X[:, 0] + rng.normal(size=n)  # no group effect
+    m = LMMNN(**KW).fit(X, y, groups=G)
+    t = m.test_random_effect(X, y, G, B=4, random_state=0)
+    assert t['statistic'] < 5 and t['p_value'] > 0.2
+    if t['statistic'] == 0:
+        assert t['p_value_chibar'] == 1.0
+
+
+def test_random_effect_test_crossed_and_glmm():
+    X, y, G = _data('poisson', crossed=True)
+    m = LMMNN(mode='glmm', family='poisson', **KW).fit(X, y, groups=G)
+    t = m.test_random_effect(X, y, G, factor='group1', B=2, random_state=0)
+    assert t.name == 'group1' and t['n_boot'] == 2
+    # the null keeps the other factor, re-estimated
+    assert len(m.random_effect_test_['null_fit']['s2b']) == 1
+    with pytest.raises(ValueError, match='factor must be one of'):
+        m.test_random_effect(X, y, G, factor='nope', B=2)
+
+
+def test_lr_statistic_matches_lmm_likelihoods():
+    from lmmnn.bootstrap import lr_statistic
+    from lmmnn.calc_b_hat import lmm_refit_variances
+    rng = np.random.default_rng(2)
+    n = 400
+    g = np.arange(n) % 20
+    f = rng.normal(size=n) * 0.3
+    y = f + rng.normal(0, 0.6, 20)[g] + rng.normal(size=n)
+    stat, null = lr_statistic('intercepts', None, [g], [20], y, f, 0)
+    _, _, nll1 = lmm_refit_variances([g], [20], y, f, 1.0, [1.0])
+    r = y - f
+    nll0 = 0.5 * n * (np.log(2 * np.pi * np.mean(r ** 2)) + 1)
+    assert stat == pytest.approx(2 * (nll0 - nll1)) and null['s2e'] == pytest.approx(np.mean(r ** 2))

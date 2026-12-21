@@ -417,6 +417,11 @@ class LMMNN(BaseEstimator):
         model = Model(inputs=[X_input, y_input] + Z_inputs, outputs=nll)
         model.compile(optimizer=keras.optimizers.Adam(self.learning_rate), jit_compile=False)
         self.fixed_model_ = Model(inputs=X_input, outputs=f_out)
+        # warm start (set by bootstrap_variances / test_random_effect on their refits only):
+        # begin from a fitted model's weights, variance parameters included
+        warm = getattr(self, '_warm_start_weights', None)
+        if warm is not None:
+            model.set_weights(warm)
 
         def _inputs(rows):
             out = [_as_input(X[rows]), _as_input(y[rows], np.float32)] + \
@@ -621,7 +626,8 @@ class LMMNN(BaseEstimator):
         out.index.name = None
         return out
 
-    def bootstrap_variances(self, X, y, groups, B=200, kind='parametric', level=0.95, random_state=None):
+    def bootstrap_variances(self, X, y, groups, B=200, kind='parametric', level=0.95, random_state=None,
+                            warm_start=False, n_jobs=1):
         """Bootstrap intervals for the variance components and ICCs that retrain
         the network, so they include the uncertainty from training f(X) that the
         Wald intervals of ``variance_summary()`` leave out.
@@ -640,6 +646,17 @@ class LMMNN(BaseEstimator):
             factor only).
         level : confidence level.
         random_state : seed for the resampling and for each refit's network.
+        warm_start : bool
+            Start each refit from this fit's weights (variance parameters
+            included) instead of a fresh initialisation; early stopping then
+            usually ends training after a few epochs. Faster, but a refit that
+            starts at the fitted optimum may vary less than one trained from
+            scratch, so its intervals may be narrower: not yet checked by
+            simulation. Default False (train from scratch).
+        n_jobs : int
+            Worker processes for the refits (-1: all cores). Each refit's seeds
+            depend only on its index, so the result does not depend on n_jobs.
+            Workers are started with 'spawn' and use one TensorFlow thread each.
 
         Available after fitting in 'intercepts' and 'glmm' modes with
         ``refit_variances=True``, as ``variance_summary()``.
@@ -654,12 +671,43 @@ class LMMNN(BaseEstimator):
         row with fewer than 5 usable draws has no intervals.
 
         Sets ``bootstrap_draws_`` (DataFrame, one row per fit, NaN for a failed
-        fit) and ``bootstrap_info_`` (kind, B, level, random_state, n_failed, and
-        n_warned: fits that raised a warning, which are kept). Warnings from the
-        refits are not shown; failed refits are dropped with an LMMNNWarning.
+        fit) and ``bootstrap_info_`` (kind, B, level, random_state, warm_start,
+        n_failed, and n_warned: fits that raised a warning, which are kept).
+        Warnings from the refits are not shown; failed refits are dropped with an
+        LMMNNWarning.
         """
         from lmmnn.bootstrap import run_bootstrap
-        return run_bootstrap(self, X, y, groups, B=B, kind=kind, level=level, random_state=random_state)
+        return run_bootstrap(self, X, y, groups, B=B, kind=kind, level=level, random_state=random_state,
+                             warm_start=warm_start, n_jobs=n_jobs)
+
+    def test_random_effect(self, X, y, groups, factor=None, B=200, random_state=None, warm_start=False,
+                           n_jobs=1):
+        """Test H0: the variance of grouping factor ``factor`` is 0, by a parametric
+        bootstrap of the likelihood ratio that retrains the network.
+
+        The statistic is T = 2 (NLL_0 - NLL_1): the full-data likelihood (Gaussian;
+        Laplace for 'glmm', as ``variance_summary()``) maximised over the variances
+        with f_hat(X) as an offset, without (NLL_0) and with (NLL_1) the factor. Its
+        null distribution is simulated: y* from the fitted mean with that factor's
+        variance 0 and the other variance components (and s2e or theta) re-estimated
+        under H0; the whole model, network included, is refit to each y* and T
+        recomputed. So the test accounts for the network absorbing group signal or
+        noise, which the usual asymptotic reference (a 50:50 mixture of chi2_0 and
+        chi2_1, reported as ``p_value_chibar``) ignores: that p-value treats f as
+        known.
+
+        X, y, groups : the training data (all training levels). factor : name of the
+            grouping factor to test (default: the first). B, random_state,
+            warm_start, n_jobs : as in ``bootstrap_variances()``.
+
+        Available in 'intercepts' and 'glmm' modes with ``refit_variances=True``.
+        Returns a Series: statistic, p_value = (1 + #{T* >= T}) / (n_boot + 1),
+        p_value_chibar, n_boot (refits that succeeded), B. Sets
+        ``random_effect_test_`` (the null draws, the null fit, n_failed, n_warned).
+        """
+        from lmmnn.bootstrap import run_re_test
+        return run_re_test(self, X, y, groups, factor=factor, B=B, random_state=random_state,
+                           warm_start=warm_start, n_jobs=n_jobs)
 
     def _record_convergence(self, info):
         """Collect solver status into ``converged_`` (and ``solver_info_``); warn on failure."""
