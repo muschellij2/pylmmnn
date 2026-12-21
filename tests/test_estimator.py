@@ -1,4 +1,6 @@
 """End-to-end fits of the LMMNN estimator on simulated data."""
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -278,3 +280,21 @@ def test_blup_glmm_single_group_is_laplace_conditional_mode():
     codes = np.searchsorted(cats, g)
     expected = glmm_conditional_modes([codes], [len(cats)], y, eta, [m.sigma2_b_["group0"]])
     np.testing.assert_allclose(m.random_effects_.reindex(cats).to_numpy(), expected, rtol=1e-4, atol=1e-6)
+
+
+def test_warns_when_validation_split_leaves_no_rows():
+    from lmmnn import LMMNNWarning
+    rng = np.random.default_rng(0)
+    g = np.arange(60)  # all singletons: within-groups validation must give every row back
+    X = rng.normal(size=(60, 2))
+    y = X[:, 0] + rng.normal(size=60)
+    with pytest.warns(LMMNNWarning, match='no validation rows'):
+        m = LMMNN('intercepts', hidden_units=(4,), epochs=2, patience=1,
+                  validation_split=0.2, random_state=0).fit(X, y, groups=g)
+    assert len(m.validation_index_) == 0
+    assert 'val_loss' not in m.history_.history
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter('always')
+        LMMNN('intercepts', hidden_units=(4,), epochs=1, patience=None,
+              validation_split=0, random_state=0).fit(X, y, groups=g)
+    assert not any('no validation rows' in str(w.message) for w in rec)
