@@ -621,6 +621,46 @@ class LMMNN(BaseEstimator):
         out.index.name = None
         return out
 
+    def bootstrap_variances(self, X, y, groups, B=200, kind='parametric', level=0.95, random_state=None):
+        """Bootstrap intervals for the variance components and ICCs that retrain
+        the network, so they include the uncertainty from training f(X) that the
+        Wald intervals of ``variance_summary()`` leave out.
+
+        Opt-in and costly: B full fits (network and refit) with this estimator's
+        settings. ``variance_summary()`` is unchanged and stays the default.
+
+        X, y, groups : the data the model was fit on (the estimator does not keep
+            them). ``groups`` must have the training levels, all of them.
+        B : number of bootstrap fits.
+        kind : {'parametric', 'cluster'}
+            ``'parametric'`` simulates y* = f_hat(X) + Z b* (+ e*) from the fitted
+            variances (for 'glmm', y* from the family, with theta for 'negbin'),
+            keeping X and the grouping. ``'cluster'`` resamples levels of the
+            grouping factor with replacement, with their rows (one grouping
+            factor only).
+        level : confidence level.
+        random_state : seed for the resampling and for each refit's network.
+
+        Available after fitting in 'intercepts' and 'glmm' modes with
+        ``refit_variances=True``, as ``variance_summary()``.
+
+        Returns a DataFrame indexed as ``variance_summary()``, with the estimate,
+        the bootstrap bias-corrected estimate, ``n_boot`` (draws used) and three
+        intervals, all formed on the log scale (variances, theta) or logit scale
+        (ICCs) and mapped back: basic (``basic_lower``/``basic_upper``),
+        bias-corrected normal (``normal_*``) and percentile (``percentile_*``). No
+        type is recommended yet: simulations comparing them are in progress. Draws
+        at a variance's bound (0) are dropped, so ``n_boot`` can be below B; a
+        row with fewer than 5 usable draws has no intervals.
+
+        Sets ``bootstrap_draws_`` (DataFrame, one row per fit, NaN for a failed
+        fit) and ``bootstrap_info_`` (kind, B, level, random_state, n_failed, and
+        n_warned: fits that raised a warning, which are kept). Warnings from the
+        refits are not shown; failed refits are dropped with an LMMNNWarning.
+        """
+        from lmmnn.bootstrap import run_bootstrap
+        return run_bootstrap(self, X, y, groups, B=B, kind=kind, level=level, random_state=random_state)
+
     def _record_convergence(self, info):
         """Collect solver status into ``converged_`` (and ``solver_info_``); warn on failure."""
         self.solver_info_ = dict(info)
