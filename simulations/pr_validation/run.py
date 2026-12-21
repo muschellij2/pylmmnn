@@ -6,14 +6,21 @@ Scenarios (nonlinear f, random intercepts):
   pois1   Poisson,  one factor   q=100, m=10, s2b=0.3
   pois2   Poisson,  crossed      q=(50, 40), n=1500, s2b=(0.3, 0.2)
   binom1  binomial, one factor   q=100, m=10, s2b=1.0   (regression check for #8)
+  probit1 binomial (probit), one factor  q=100, m=10, s2b=0.5
+  probit2 binomial (probit), crossed     q=(50, 40), n=1500, s2b=(0.5, 0.3)
+  nb1     negative binomial (NB2, theta=2), one factor  q=100, m=10, s2b=0.3
+  nb2     negative binomial (NB2, theta=2), crossed     q=(50, 40), n=1500, s2b=(0.3, 0.2)
 
 Each replicate is fitted twice (restore_best_weights True / False). Recorded:
 SGD (minibatch) and refit variances, an oracle refit with the true f as offset
 (lmm_refit_variances / glmm_refit_variances, which equal lmer / glmer), the
 correlation of predicted with true random effects, and test loss on new rows of
-seen groups with and without random effects.
+seen groups with and without random effects. For nb1 / nb2 also the dispersion theta
+(SGD, refit and oracle); the oracle equals glmmTMB::nbinom2 with the true f as offset.
 
 Usage: python run.py --reps 30 --workers 8 --out results
+       python run.py --scenarios probit1,probit2,nb1,nb2 --reps 100 --restore true \
+           --workers 4 --out results_families
 """
 import argparse
 import json
@@ -29,16 +36,22 @@ SCEN = {
     'pois1': dict(family='poisson', qs=(100,), n=1000, s2b=(0.3,)),
     'pois2': dict(family='poisson', qs=(50, 40), n=1500, s2b=(0.3, 0.2)),
     'binom1': dict(family='binomial', qs=(100,), n=1000, s2b=(1.0,)),
+    'probit1': dict(family='binomial_probit', qs=(100,), n=1000, s2b=(0.5,)),
+    'probit2': dict(family='binomial_probit', qs=(50, 40), n=1500, s2b=(0.5, 0.3)),
+    'nb1': dict(family='negbin', qs=(100,), n=1000, s2b=(0.3,), theta=2.0),
+    'nb2': dict(family='negbin', qs=(50, 40), n=1500, s2b=(0.3, 0.2), theta=2.0),
 }
 N_TEST_PER = 3  # test rows per level of the first factor
 
 
 def f_true(X, family):
     f = 1.5 * np.sin(np.pi * X[:, 0]) + X[:, 1] ** 2 + X[:, 2] * X[:, 3] - 0.5 * X[:, 4]
-    if family == 'poisson':
+    if family in ('poisson', 'negbin'):
         return 0.4 * f + 0.5   # mean count around 2
     if family == 'binomial':
         return 0.8 * f - 0.3
+    if family == 'binomial_probit':
+        return 0.5 * f - 0.2   # probit scale: latent residual variance 1 (vs pi^2/3)
     return f
 
 
@@ -61,6 +74,12 @@ def simulate(sc, rng):
         y = eta + rng.normal(0, np.sqrt(sc['s2e']), n)
     elif sc['family'] == 'poisson':
         y = rng.poisson(np.exp(eta)).astype(float)
+    elif sc['family'] == 'negbin':  # NB2 as a Poisson-gamma mixture, Var = mu + mu^2 / theta
+        mu = np.exp(eta)
+        y = rng.poisson(rng.gamma(sc['theta'], mu / sc['theta'])).astype(float)
+    elif sc['family'] == 'binomial_probit':
+        from scipy.special import ndtr
+        y = rng.binomial(1, ndtr(eta)).astype(float)
     else:
         y = rng.binomial(1, 1 / (1 + np.exp(-eta))).astype(float)
     tr = np.arange(n) < n_tr
@@ -70,7 +89,7 @@ def simulate(sc, rng):
 def loss(y, mu, family):
     if family == 'gaussian':
         return float(np.mean((y - mu) ** 2))
-    if family == 'poisson':  # mean Poisson deviance
+    if family in ('poisson', 'negbin'):  # mean Poisson deviance (also for negbin)
         with np.errstate(divide='ignore', invalid='ignore'):
             t = np.where(y > 0, y * np.log(y / mu), 0.0)
         return float(np.mean(2 * (t - (y - mu))))
@@ -112,6 +131,10 @@ def one(name, rep, restore):
         out['s2e_refit'] = m.sigma2_e_
         s2e_o, s2b_o, _ = lmm_refit_variances(z_list, qs, y[tr], f[tr], 1.0, np.ones(len(qs)))
         out['s2e_oracle'], out['s2b_oracle'] = s2e_o, s2b_o.tolist()
+    elif fam == 'negbin':
+        s2b_o, th_o, _ = glmm_refit_variances(z_list, qs, y[tr], f[tr], np.ones(len(qs)), family=fam)
+        out['s2b_oracle'] = s2b_o.tolist()
+        out['theta_sgd'], out['theta_refit'], out['theta_oracle'] = m.theta_minibatch_, m.theta_, float(th_o)
     else:
         s2b_o, _ = glmm_refit_variances(z_list, qs, y[tr], f[tr], np.ones(len(qs)), family=fam)
         out['s2b_oracle'] = s2b_o.tolist()

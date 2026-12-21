@@ -2,7 +2,8 @@
 
 Interval methods: wald, oracle, split, crossfit (LMMNN, Wald on an offset refit);
 gpboost, linear (GPBoost, Gaussian cells); and from the retraining bootstraps
-(boot: parametric, cboot: cluster) the basic, bias-corrected normal and percentile
+(boot: parametric, cboot: cluster; pkgboot: the package's parametric bootstrap_variances,
+from package_check.py) the basic, bias-corrected normal and percentile
 intervals, formed on the log scale (variances, theta) or logit scale (ICCs) and mapped
 back. Target: the attainable value where one is defined (actigraphy), else the
 generating value.
@@ -16,7 +17,7 @@ from scipy.stats import norm
 HERE = os.path.dirname(os.path.abspath(__file__))
 Z = norm.ppf(0.975)
 WALD = ('oracle', 'wald', 'split', 'crossfit', 'gpboost', 'linear')
-BOOT = ('boot', 'cboot')
+BOOT = ('boot', 'cboot', 'pkgboot', 'pkgboot_warm')  # pkg*: LMMNN.bootstrap_variances (package_check.py)
 
 
 def g(x, icc):

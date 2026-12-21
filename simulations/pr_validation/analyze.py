@@ -17,9 +17,9 @@ for p in sorted(glob.glob(os.path.join(res_dir, '*.json'))):
     r = json.load(open(p))
     (failed if 'error' in r else rows).append(r)
 
-lines = ['# Validation of the variance refit, restore_best_weights and Poisson GLMM', '',
+lines = ['# Validation of the variance refit, restore_best_weights and GLMM families', '',
          '%d fits, %d failed. Truth: the generating variance. Oracle: full-data ML/Laplace refit '
-         'with the true f as offset (equals lmer/glmer). SGD: the minibatch estimate. '
+         'with the true f as offset (equals lmer/glmer; glmmTMB::nbinom2 for negbin). SGD: the minibatch estimate. '
          'Refit: the package estimate. Mean (SD) over replicates.' % (len(rows) + len(failed), len(failed)), '']
 for r in failed:
     lines.append('- FAILED %s: %s' % (r['path'], r['error'][:200]))
@@ -41,12 +41,16 @@ for name, sc in SCEN.items():
         hdr += ['s2b%d SGD' % k, 's2b%d refit' % k, 's2b%d oracle' % k]
     if sc['family'] == 'gaussian':
         hdr += ['s2e SGD', 's2e refit', 's2e oracle']
+    if sc['family'] == 'negbin':
+        hdr += ['theta SGD', 'theta refit', 'theta oracle']
     hdr += ['RE cor', 'f MSE (test X)', 'test loss RE', 'test loss no RE']
     lines += ['| ' + ' | '.join(hdr) + ' |', '|' + '---|' * len(hdr)]
     by = {}
     for restore in (True, False):
         S = [r for r in R if r['restore'] == restore]
         by[restore] = {(r['rep']): r for r in S}
+        if not S:
+            continue
         row = [str(restore), str(len(S)), '%.1f' % np.mean([r['n_epochs'] for r in S]),
                '%.0f%%' % (100 * np.mean([r['best_epoch'] < r['n_epochs'] for r in S]))]
         for k in range(len(sc['qs'])):
@@ -55,6 +59,8 @@ for name, sc in SCEN.items():
         if sc['family'] == 'gaussian':
             row += [ms([r['s2e_sgd'] for r in S]), ms([r['s2e_refit'] for r in S]),
                     ms([r['s2e_oracle'] for r in S])]
+        if sc['family'] == 'negbin':
+            row += [ms([r['theta_%s' % e] for r in S]) for e in ('sgd', 'refit', 'oracle')]
         row += [ms([np.mean(r['re_cor']) for r in S]), ms([r['f_mse'] for r in S]),
                 ms([r['test_loss_re'] for r in S]), ms([r['test_loss_nore'] for r in S])]
         lines.append('| ' + ' | '.join(row) + ' |')
@@ -69,6 +75,8 @@ for name, sc in SCEN.items():
                      % (len(reps), paired('test_loss_re'), paired('f_mse')))
     for restore in (True, False):
         S = [r for r in R if r['restore'] == restore]
+        if not S:
+            continue
         parts = []
         for k, s2 in enumerate(sc['s2b']):
             for est in ('sgd', 'refit', 'oracle'):
@@ -80,6 +88,10 @@ for name, sc in SCEN.items():
             for est in ('sgd', 'refit', 'oracle'):
                 v = np.array([r['s2e_%s' % est] for r in S])
                 parts.append('s2e %s bias %+.3f RMSE %.3f' % (est, v.mean() - sc['s2e'], np.sqrt(np.mean((v - sc['s2e']) ** 2))))
+        if sc['family'] == 'negbin':
+            for est in ('sgd', 'refit', 'oracle'):
+                v = np.array([r['theta_%s' % est] for r in S])
+                parts.append('theta %s median %.2f (truth %.1f), bias %+.3f' % (est, np.median(v), sc['theta'], v.mean() - sc['theta']))
         lines.append('')
         lines.append('restore=%s: ' % restore + '; '.join(parts) + '.')
     lines.append('')
