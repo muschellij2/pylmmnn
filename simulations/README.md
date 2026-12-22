@@ -12,6 +12,7 @@ not tracked (see `.gitignore`); each study's `results/summary.md` is.
 | `icc_bootstrap/` | S4 | Actigraphy-like design: attainable targets, bootstrap variants, lmer comparison; GPBoost on the raw curves (`run_gpboost.py`) |
 | `pr_validation/` | S5 | Full-data variance refit and best-weight restore, before/after; probit and negative binomial (`results_families/`) |
 | `re_test/` | S9 | Size and power of the bootstrap test of s2b = 0 (`LMMNN.test_random_effect`) against the f-known chi-bar reference and a linear LMM |
+| `double_boot/` | S10 | Fast double bootstrap: calibrated intervals for the variances and ICC on S2's cells |
 | `s11_precedents/` | S11 | Austin & Leckie (2020) logistic replication and its learned-mean extension (fixed-f vs retraining bootstrap); Mendez-Lohr / Krennmair residual-variance correction; actigraphy pseudo-true check; B sensitivity; training randomness; crossed, Poisson, overfit-network and step-mean bootstrap cells; bootstrap-t |
 
 Each script's docstring gives its usage. Run from the repo root with the package
