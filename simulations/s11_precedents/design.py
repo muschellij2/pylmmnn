@@ -110,3 +110,55 @@ def simulate_g(c, rng):
         s = np.where(X[:, 0] > 0, 0.5, -0.5)
         y, f = y + s, f + s
     return X, y, groups, f
+
+
+# ------------------------------------------------------------------ part h
+# Conditional cells, decided before part g's results were examined: run only if the
+# retraining bootstrap fixes Poisson s2b coverage in part g (bcnorm with the boundary
+# fallback covering >= 0.90 in fam_poisson; cross-fit covers 0.53 and Wald 0.73 there).
+PROBIT_VARIANCE = 1.0
+
+
+def cells_h():
+    """Negative binomial (S3's fam_negbin data) and probit (S3's fam_binomial design,
+    probit link) cells with the retraining bootstrap."""
+    c3 = s3design.cells()
+    return {'fam_negbin': dict(c3['fam_negbin'], boot=True, B=100),
+            'fam_probit': dict(c3['fam_binomial'], family='binomial_probit', boot=True, B=100)}
+
+
+def names_h(c):
+    if c['family'] == 'binomial_probit':
+        return ['group0', 'icc:group0']
+    return s3design.names(c)
+
+
+def truth_h(c):
+    if c['family'] == 'binomial_probit':
+        return {'group0': c['s2b'], 'icc:group0': c['s2b'] / (c['s2b'] + PROBIT_VARIANCE)}, None
+    return s3design.truth(c)
+
+
+def simulate_h(c, rng):
+    """S3's generator; for probit, S3's binomial design (one balanced grouping factor,
+    normal b, f = 0.8 f_true - 0.3) with y ~ Bernoulli(Phi(f + b))."""
+    if c['family'] != 'binomial_probit':
+        return s3design.simulate(c, rng)
+    from scipy.special import ndtr
+    q, m = c['q'], c['m']
+    g = np.repeat(np.arange(q), m)
+    n = g.size
+    X = rng.uniform(-1, 1, (n, c['p']))
+    b = rng.normal(0, np.sqrt(c['s2b']), q)
+    f = 0.8 * s3design.f_true(X) - 0.3
+    y = rng.binomial(1, ndtr(f + b[g])).astype(float)
+    return X, y, g, f
+
+
+def simulate_from_fit_h(c, rng, f_hat, groups, est):
+    if c['family'] != 'binomial_probit':
+        return s3design.simulate_from_fit(c, rng, f_hat, groups, est)
+    from scipy.special import ndtr
+    g = np.asarray(groups)
+    eta = f_hat + rng.normal(0, np.sqrt(max(est['group0'], 0.0)), int(g.max()) + 1)[g]
+    return rng.binomial(1, ndtr(eta)).astype(float)

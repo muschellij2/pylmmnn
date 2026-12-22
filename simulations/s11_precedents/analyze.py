@@ -376,16 +376,21 @@ def part_e(lines, res):
 
 
 # ------------------------------------------------------------------ part g
-def part_g(lines, res):
-    data = load(res, 'g')
+def part_g(lines, res, part='g'):
+    data = load(res, part)
     if not data:
         return
-    lines += ['## Part g: extra retraining-bootstrap cells', '']
+    lines += ['## Part %s: %s' % (part, 'extra retraining-bootstrap cells' if part == 'g'
+                                   else 'negative binomial and probit (conditional on part g)'), '']
     for cell in sorted(data):
         reps = data[cell]
         r0 = next(iter(reps.values()))
         meth = {}
         for r in reps.values():
+            fb, fb0 = fb_ivs(r['names'], r['theta_hat'], r['boot'])
+            for k in r['names']:
+                meth.setdefault('boot_bcnorm_fb', {}).setdefault(k, []).append(fb[k])
+                meth.setdefault('boot_bcnorm_fb0', {}).setdefault(k, []).append(fb0[k])
             for j, k in enumerate(r['names']):
                 icc = k.startswith('icc')
                 meth.setdefault('oracle', {}).setdefault(k, []).append(_wald_iv(r['oracle'].get(k)))
@@ -409,6 +414,7 @@ def main(res=os.path.join(HERE, 'results'), s2=None):
     part_d(lines, res)
     part_e(lines, res)
     part_g(lines, res)
+    part_g(lines, res, 'h')
     out = os.path.join(res, 'summary.md')
     with open(out, 'w') as fh:
         fh.write('\n'.join(lines))
