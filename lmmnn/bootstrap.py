@@ -17,8 +17,13 @@ and mapped back: basic, bias-corrected normal and percentile. A fourth,
 ``normal_fb``, is the normal interval with a fallback at the boundary: when the
 estimate is 0 or more than (1 - level)/2 of the draws are at the bound, the
 log/logit scale cannot hold the draws and it is the percentile interval of all
-draws, zeros included, on the natural scale. No interval type is singled out yet;
-simulations comparing them are in progress.
+draws, zeros included, on the natural scale. ``normal_fb`` is the recommended
+interval and is also returned as ``lower``/``upper``: across the simulation
+scenarios it had the best worst-case coverage of the four for the random-effect
+variances and ICCs. The others are kept for comparison. Two known weak spots:
+the residual variance when the network overfits (the bootstrap refits overfit
+too, and coverage can fall far below nominal), and count families (Poisson
+random-effect variance about 0.82 at 95%).
 
 The same refit engine gives a parametric-bootstrap likelihood-ratio test of a zero
 random-effect variance (``LMMNN.test_random_effect``). Refits can start from the
@@ -34,7 +39,7 @@ from scipy.stats import chi2, norm
 
 from lmmnn.calc_b_hat import GLMM_FAMILIES
 
-INTERVAL_COLUMNS = ['estimate', 'bias_corrected', 'n_boot',
+INTERVAL_COLUMNS = ['estimate', 'lower', 'upper', 'bias_corrected', 'n_boot',
                     'basic_lower', 'basic_upper', 'normal_lower', 'normal_upper',
                     'percentile_lower', 'percentile_upper', 'n_at_bound', 'boundary',
                     'normal_fb_lower', 'normal_fb_upper']
@@ -78,7 +83,8 @@ def bootstrap_intervals(estimate, draws, level=0.95):
     then ``normal_fb`` is the natural-scale percentile interval of all finite draws,
     those at the bound included (its lower limit may be 0), and otherwise it equals
     ``normal``. It is defined when at least 5 finite draws exist, so it also covers
-    an estimate of 0, which the other three cannot.
+    an estimate of 0, which the other three cannot. ``lower``/``upper`` are
+    ``normal_fb``, the recommended interval.
     """
     alpha = (1 - level) / 2
     z = norm.ppf(1 - alpha)
@@ -123,6 +129,7 @@ def bootstrap_intervals(estimate, draws, level=0.95):
             row['normal_fb_lower'], row['normal_fb_upper'] = row['normal_lower'], row['normal_upper']
         rows.append(row)
     out = pd.DataFrame(rows, index=estimate.index).reindex(columns=INTERVAL_COLUMNS)
+    out['lower'], out['upper'] = out['normal_fb_lower'], out['normal_fb_upper']
     out['n_boot'] = out['n_boot'].astype(int)
     out['n_at_bound'] = out['n_at_bound'].astype(int)
     out['boundary'] = out['boundary'].astype(bool)

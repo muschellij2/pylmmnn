@@ -662,8 +662,8 @@ class LMMNN(BaseEstimator):
         ``refit_variances=True``, as ``variance_summary()``.
 
         Returns a DataFrame indexed as ``variance_summary()``, with the estimate,
-        the bootstrap bias-corrected estimate, ``n_boot`` (draws used) and three
-        intervals, all formed on the log scale (variances, theta) or logit scale
+        the recommended interval (``lower``/``upper``, see below), the bootstrap
+        bias-corrected estimate, ``n_boot`` (draws used) and three intervals, all formed on the log scale (variances, theta) or logit scale
         (ICCs) and mapped back: basic (``basic_lower``/``basic_upper``),
         bias-corrected normal (``normal_*``) and percentile (``percentile_*``). Draws
         at a variance's bound (0) are dropped from these, so ``n_boot`` can be below
@@ -672,8 +672,13 @@ class LMMNN(BaseEstimator):
         than (1 - level)/2 of the draws at the bound, and ``normal_fb_*`` is the
         normal interval with a boundary fallback: on the boundary, the percentile
         interval of all draws, zeros included, on the natural scale (lower limit
-        possibly 0); otherwise the normal interval. No type is recommended yet:
-        simulations comparing them are in progress.
+        possibly 0); otherwise the normal interval. ``lower``/``upper`` repeat
+        ``normal_fb_*``, the recommended interval: in simulation it had the best
+        worst-case coverage of the four for the random-effect variances and ICCs.
+        Treat the residual-variance interval with caution when the network may
+        overfit (the refits overfit too and the interval can miss badly), and
+        expect some undercoverage for count families (about 0.82 for a Poisson
+        random-effect variance at level 0.95).
 
         Sets ``bootstrap_draws_`` (DataFrame, one row per fit, NaN for a failed
         fit) and ``bootstrap_info_`` (kind, B, level, random_state, warm_start,
