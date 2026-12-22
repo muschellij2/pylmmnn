@@ -166,14 +166,20 @@ def part_b(lines, res, s2):
         return
     lines += ['## Part b: residual variance, Mendez-Lohr correction of the cross-fit estimate', '',
               'insample: S2 refit (needs the S2 results dir); crossfit: 5-fold cross-fit refit; '
-              'ml: crossfit minus K-hat (Wald SE of crossfit); cf_bcnorm: bootstrap bias-corrected '
-              'crossfit; bracket: [S2 bcnorm lower, crossfit Wald upper].', '',
+              'ml: crossfit minus K-hat (Wald SE of crossfit); ml_boot: the same centre, log-normal '
+              'interval with the SD of the cross-fit bootstrap draws; cf_bcnorm: bootstrap bias-corrected '
+              'crossfit; bracket: [S2 bcnorm lower, crossfit Wald upper]; '
+              'proj: projection-fit combination (a*insample + crossfit)/(a+1), a = K/(K-1), from '
+              'E[insample] = s2e(1 - df/n) and E[crossfit] = s2e(1 + a df/n); its interval is '
+              'log-normal with the SD bounded by (a*sd_in + sd_cf)/(a+1) (perfect correlation), '
+              'sd_in and sd_cf the SDs of S2\'s bootstrap draws and the cross-fit bootstrap draws. '
+              'Undefined intervals count as misses.', '',
               '| cell | n | target | method | mean est | cover | cover att | width |', '|---|---|---|---|---|---|---|---|']
     for cell in sorted(data):
         reps = data[cell]
         r0 = next(iter(reps.values()))
         tr, att = r0['truth']['residual'], (r0['targets'] or {}).get('residual')
-        rows = {}
+        rows, dfn = {}, []
         for rep, r in reps.items():
             cf = r['crossfit']['residual']
             kh = np.nanmean([v for v in r['K_b'] if v is not None])
@@ -185,26 +191,53 @@ def part_b(lines, res, s2):
                 rows.setdefault('ml', []).append((ml, (ml * np.exp(-h), ml * np.exp(h))))
             else:
                 rows.setdefault('ml', []).append((ml, None))
-            if len(d) >= 5:
-                t, tb = np.log(cf[0]), np.log(d[d > 0])
+            d = d[np.isfinite(d) & (d > 0)]
+            if len(d) >= 5 and ml > 0:
+                h = Z * d.std(ddof=1) / ml
+                rows.setdefault('ml_boot', []).append((ml, (ml * np.exp(-h), ml * np.exp(h))))
+            else:
+                rows.setdefault('ml_boot', []).append((ml, None))
+            if len(d) >= 5 and cf[0] > 0:
+                t, tb = np.log(cf[0]), np.log(d)
                 bias, sd = tb.mean() - t, tb.std(ddof=1)
                 rows.setdefault('cf_bcnorm', []).append((np.exp(t - bias), (np.exp(t - bias - Z * sd),
                                                                             np.exp(t - bias + Z * sd))))
+            else:
+                rows.setdefault('cf_bcnorm', []).append((np.nan, None))
             s2r = _s2_rec(s2, cell, rep)
-            if s2r:
-                j = s2r['names'].index('residual')
-                rows.setdefault('insample', []).append((s2r['theta_hat'][j], _wald_iv(s2r['wald']['residual'])))
-                boot = [b[j] if b else None for b in s2r.get('boot') or []]
-                iv = boot_ivs(s2r['theta_hat'][j], np.nan, boot) if boot else {}
-                if iv.get('bcnorm'):
-                    rows.setdefault('insample_bcnorm', []).append((s2r['theta_hat'][j], iv['bcnorm']))
-                    rows.setdefault('bracket', []).append((np.nan, (iv['bcnorm'][0], cf[3])))
+            if s2:
+                j = s2r['names'].index('residual') if s2r else None
+                ins = s2r['theta_hat'][j] if s2r else np.nan
+                rows.setdefault('insample', []).append((ins, _wald_iv(s2r['wald']['residual']) if s2r else None))
+                boot = [b[j] if b else None for b in s2r.get('boot') or []] if s2r else []
+                iv = boot_ivs(ins, np.nan, boot) if boot else {}
+                ok = bool(iv.get('bcnorm'))
+                rows.setdefault('insample_bcnorm', []).append((ins, iv['bcnorm'] if ok else None))
+                rows.setdefault('bracket', []).append((np.nan, (iv['bcnorm'][0], cf[3]) if ok else None))
+                # projection-fit combination of the in-sample and cross-fit estimates
+                a = r['K'] / (r['K'] - 1)
+                bi = np.array([np.nan if v is None else v for v in boot], float)
+                bi = bi[np.isfinite(bi) & (bi > 0)]
+                if ins > 0 and cf[0] > 0:
+                    pr = (a * ins + cf[0]) / (a + 1)
+                    rr = cf[0] / ins
+                    dfn.append((rr - 1) / (a + rr))
+                    if len(bi) >= 20 and len(d) >= 5:
+                        sdp = (a * bi.std(ddof=1) + d.std(ddof=1)) / (a + 1)
+                        h = Z * sdp / pr
+                        rows.setdefault('proj', []).append((pr, (pr * np.exp(-h), pr * np.exp(h))))
+                    else:
+                        rows.setdefault('proj', []).append((pr, None))
+                else:
+                    rows.setdefault('proj', []).append((np.nan, None))
         for m, v in rows.items():
             ivs = [x[1] for x in v]
             c, mc, w, n, u = score(ivs, tr)
             ca = score(ivs, att)[0] if att else np.nan
             lines.append('| %s | %d | %.3f | %s | %.3f | %.2f (%.2f) | %.2f | %.3f |' % (
                 cell, n, tr, m, np.nanmean([x[0] for x in v]), c, mc, ca, w))
+        if dfn:
+            lines.append('| %s | | | median implied df/n | %.3f | | | |' % (cell, np.median(dfn)))
         lines.append('| %s | | | mean K-hat | %.3f | | | |' % (
             cell, np.mean([np.nanmean([x for x in r['K_b'] if x is not None]) for r in reps.values()])))
     lines.append('')
