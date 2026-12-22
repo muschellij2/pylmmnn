@@ -229,3 +229,44 @@ def test_lr_statistic_matches_lmm_likelihoods():
     r = y - f
     nll0 = 0.5 * n * (np.log(2 * np.pi * np.mean(r ** 2)) + 1)
     assert stat == pytest.approx(2 * (nll0 - nll1)) and null['s2e'] == pytest.approx(np.mean(r ** 2))
+
+
+def test_normal_fallback_at_the_boundary():
+    rng = np.random.default_rng(2)
+    level = 0.95
+    # interior: no draws at the bound -> normal_fb equals normal
+    est = pd.Series({'g': 0.5})
+    out = bootstrap_intervals(est, pd.DataFrame({'g': np.exp(rng.normal(np.log(0.5), 0.3, 200))}), level)
+    r = out.loc['g']
+    assert not r['boundary'] and r['n_at_bound'] == 0
+    assert r['normal_fb_lower'] == r['normal_lower'] and r['normal_fb_upper'] == r['normal_upper']
+    # many draws at the bound -> natural-scale percentile of all draws, zeros kept
+    d = np.r_[np.zeros(40), np.exp(rng.normal(np.log(0.05), 0.5, 160))]
+    r = bootstrap_intervals(pd.Series({'g': 0.04}), pd.DataFrame({'g': d}), level).loc['g']
+    assert r['boundary'] and r['n_at_bound'] == 40 and r['n_boot'] == 160
+    assert r['normal_fb_lower'] == 0.0
+    assert r['normal_fb_upper'] == pytest.approx(np.quantile(d, 0.975))
+    assert np.isfinite(r['normal_lower'])  # the log-scale interval is still reported
+    # estimate of 0: only normal_fb is defined
+    r = bootstrap_intervals(pd.Series({'g': 0.0}), pd.DataFrame({'g': d}), level).loc['g']
+    assert r['boundary'] and np.isnan(r['normal_lower'])
+    assert r['normal_fb_lower'] == 0.0 and r['normal_fb_upper'] == pytest.approx(np.quantile(d, 0.975))
+    # a few draws at the bound (<= 2.5%) do not trigger the fallback
+    d2 = np.r_[np.zeros(3), np.exp(rng.normal(np.log(0.5), 0.3, 197))]
+    r = bootstrap_intervals(pd.Series({'g': 0.5}), pd.DataFrame({'g': d2}), level).loc['g']
+    assert not r['boundary'] and r['normal_fb_lower'] == r['normal_lower']
+
+
+def test_glmm_bound_counts_as_zero_and_icc_follows_its_variance():
+    rng = np.random.default_rng(4)
+    v = np.r_[np.full(50, 1e-6), np.exp(rng.normal(np.log(0.05), 0.5, 150))]
+    icc = v / (v + np.pi ** 2 / 3)
+    est = pd.Series({'g': 1e-6, 'icc:g': 1e-6 / (1e-6 + np.pi ** 2 / 3)})
+    out = bootstrap_intervals(est, pd.DataFrame({'g': v, 'icc:g': icc}))
+    for nm in ('g', 'icc:g'):
+        r = out.loc[nm]
+        assert r['n_at_bound'] == 50 and r['n_boot'] == 150 and r['boundary']
+        assert r['estimate'] == est[nm]  # reported as given
+        assert np.isnan(r['normal_lower'])  # estimate at the bound: log/logit intervals undefined
+        assert r['normal_fb_lower'] == 0.0
+    assert out.loc['g', 'normal_fb_upper'] == pytest.approx(np.quantile(np.where(v <= 1.001e-6, 0, v), 0.975))

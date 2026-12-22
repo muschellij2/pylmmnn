@@ -58,6 +58,21 @@ def boot_ivs(est, se_hat, draws, ses=None, icc=False):
     return out
 
 
+def fb_ivs(names, est, rows):
+    """The package's bcnorm with boundary fallback (lmmnn.bootstrap ``normal_fb``):
+    {name: (lo, hi) or None}. rows: one list of estimates per draw (None: failed);
+    all names together, so an ICC follows its variance's bound."""
+    import pandas as pd
+    from lmmnn.bootstrap import bootstrap_intervals
+    d = pd.DataFrame([[np.nan] * len(names) if v is None else v for v in rows], columns=names, dtype=float)
+    out = bootstrap_intervals(pd.Series(est, index=names, dtype=float), d)
+    res = {}
+    for k in names:
+        iv = (out.loc[k, 'normal_fb_lower'], out.loc[k, 'normal_fb_upper'])
+        res[k] = iv if np.all(np.isfinite(iv)) else None
+    return res
+
+
 def load(res, part):
     data = {}
     for f in sorted(glob.glob(os.path.join(res, part, '*', '*.json'))):
@@ -106,8 +121,11 @@ def part_ra(lines, res, part):
     if part == 'r':
         lines += ['Ratio = mean bootstrap SD / empirical SD of the estimate (their Figure 1); '
                   'coverage of their percentile interval (their Figure 4).', '',
-                  '| cell | n | mean tau2 | ratio SD | pct cover tau2 | pct cover ICC | bcnorm cover tau2 | wald cover tau2 |',
-                  '|---|---|---|---|---|---|---|---|']
+                  'bcnorm_fb: bcnorm with the package\'s boundary fallback (natural-scale percentile '
+                  'of all draws, zeros kept, when the estimate is 0 or > 2.5% of draws are 0).', '',
+                  '| cell | n | mean tau2 | ratio SD | pct cover tau2 | pct cover ICC | bcnorm cover tau2 '
+                  '| bcnorm_fb cover tau2 | bcnorm_fb cover ICC | wald cover tau2 |',
+                  '|---|---|---|---|---|---|---|---|---|---|']
     for cell in sorted(data):
         reps = data[cell]
         r0 = next(iter(reps.values()))
@@ -120,6 +138,8 @@ def part_ra(lines, res, part):
             est.append(tau2)
             d = np.array([np.nan if v is None else v for v in r['glmm_boot']], float)
             bsd.append(np.nanstd(d, ddof=1))
+            gfb = fb_ivs(['group0', 'icc:group0'], [tau2, r['glmm_hat'][1]],
+                         [[v, v / (v + PI2_3)] for v in d])
             for k, icc in (('group0', False), ('icc:group0', True)):
                 dd = d / (d + PI2_3) if icc else d
                 e = r['glmm_hat'][1] if icc else tau2
@@ -128,8 +148,10 @@ def part_ra(lines, res, part):
                 iv = boot_ivs(e, np.nan, dd, None, icc)
                 for t in ('basic', 'bcnorm'):
                     meth.setdefault('glmm_' + t, {}).setdefault(k, []).append(iv[t])
+                meth.setdefault('glmm_bcnorm_fb', {}).setdefault(k, []).append(gfb[k])
                 meth.setdefault('glmm_wald', {}).setdefault(k, []).append(_wald_iv(r['glmm_wald'].get(k)))
             if part == 'a':
+                fbs = {bm: fb_ivs(r['names'], r['theta_hat'], r[bm]) for bm in ('fixedf', 'boot', 'cboot') if r.get(bm)}
                 for k in r['names']:
                     j = r['names'].index(k)
                     icc = k.startswith('icc')
@@ -138,6 +160,7 @@ def part_ra(lines, res, part):
                     fx = boot_ivs(r['theta_hat'][j], np.nan, [b[j] if b else None for b in r['fixedf']], None, icc)
                     for t in ('pct', 'basic', 'bcnorm'):
                         meth.setdefault('fixedf_' + t, {}).setdefault(k, []).append(fx[t])
+                    meth.setdefault('fixedf_bcnorm_fb', {}).setdefault(k, []).append(fbs['fixedf'][k])
                     for bm in ('boot', 'cboot'):
                         if not r.get(bm):
                             continue
@@ -145,12 +168,14 @@ def part_ra(lines, res, part):
                                       [s[j] if s else None for s in r[bm + '_se']], icc)
                         for t, v in iv.items():
                             meth.setdefault('%s_%s' % (bm, t), {}).setdefault(k, []).append(v)
+                        meth.setdefault(bm + '_bcnorm_fb', {}).setdefault(k, []).append(fbs[bm][k])
         if part == 'r':
             emp = np.std(est, ddof=1)
             cov = lambda m, k: score(meth[m][k], tr[k])[0]  # noqa: E731
-            lines.append('| %s | %d | %.3f | %.2f | %.2f | %.2f | %.2f | %.2f |' % (
+            lines.append('| %s | %d | %.3f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f |' % (
                 cell, len(reps), np.mean(est), np.mean(bsd) / emp, cov('glmm_pct', 'group0'),
-                cov('glmm_pct', 'icc:group0'), cov('glmm_bcnorm', 'group0'), cov('glmm_wald', 'group0')))
+                cov('glmm_pct', 'icc:group0'), cov('glmm_bcnorm', 'group0'), cov('glmm_bcnorm_fb', 'group0'),
+                cov('glmm_bcnorm_fb', 'icc:group0'), cov('glmm_wald', 'group0')))
         else:
             secs = np.median([r['seconds'] for r in reps.values()])
             lines += ['### %s (%d datasets, n = %d, B = %d, median %.0f s per dataset)' % (
