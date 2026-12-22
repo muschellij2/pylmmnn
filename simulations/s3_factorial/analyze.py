@@ -5,8 +5,15 @@ gpboost, linear (GPBoost, Gaussian cells); and from the retraining bootstraps
 (boot: parametric, cboot: cluster; pkgboot: the package's parametric bootstrap_variances,
 from package_check.py) the basic, bias-corrected normal and percentile
 intervals, formed on the log scale (variances, theta) or logit scale (ICCs) and mapped
-back. Target: the attainable value where one is defined (actigraphy), else the
-generating value.
+back. Also two boundary fallbacks for bcnorm, from the package's bootstrap_intervals:
+bcnorm_fb (package ``normal_fb``: natural-scale percentile of all draws, zeros kept,
+when the estimate is at the bound or > 2.5% of draws are; else normal) and bcnorm_fb0
+(the same fallback only when the estimate itself is at the bound). Target: the
+attainable value where one is defined (actigraphy), else the generating value.
+
+Every dataset counts: an undefined interval (estimate at the bound, too few draws, a
+failed fit) or one with an infinite or NaN limit is a miss, reported in ``undef``.
+GPBoost and linear rows count the datasets with a GPBoost result.
 
 Usage: analyze.py [results_dir] [gpboost_results_dir]   ->  <results_dir>/summary.md
 """
@@ -42,6 +49,28 @@ def boot_iv(theta_hat, draws, icc):
     return out, float(ginv(th - bias, icc))
 
 
+def fb_ivs(names, est, rows):
+    """({name: (lo, hi) or None} for bcnorm_fb, same for bcnorm_fb0); see the docstring."""
+    import pandas as pd
+    from lmmnn.bootstrap import VAR_BOUND, bootstrap_intervals
+    d = pd.DataFrame([[np.nan] * len(names) if v is None else v for v in rows], columns=names, dtype=float)
+    e = pd.Series(est, index=names, dtype=float)
+    out = bootstrap_intervals(e, d)
+    fb, fb0 = {}, {}
+    for k in names:
+        if k.startswith('icc:'):
+            at0 = e[k[4:]] <= VAR_BOUND if k[4:] in e else e[k] <= 0
+        elif k == 'theta':
+            at0 = False
+        else:
+            at0 = e[k] <= VAR_BOUND
+        for dst, cols in ((fb, ('normal_fb_lower', 'normal_fb_upper')),
+                          (fb0, ('normal_fb_lower', 'normal_fb_upper') if at0 else ('normal_lower', 'normal_upper'))):
+            iv = (out.loc[k, cols[0]], out.loc[k, cols[1]])
+            dst[k] = iv if np.all(np.isfinite(iv)) else None
+    return fb, fb0
+
+
 def load(res):
     data = {}
     for f in sorted(glob.glob(os.path.join(res, '*', '*.json'))):
@@ -60,9 +89,17 @@ def intervals(r, gp):
     for bm in BOOT:
         if not r.get(bm):
             continue
+        fb, fb0 = fb_ivs(r['names'], r['theta_hat'], r[bm])
+        for k in r['names']:
+            for t, dct in (('bcnorm_fb', fb), ('bcnorm_fb0', fb0)):
+                iv = dct[k]
+                out.setdefault('%s_%s' % (bm, t), {})[k] = (
+                    r['theta_hat'][r['names'].index(k)], iv[0] if iv else np.nan, iv[1] if iv else np.nan)
         for j, k in enumerate(r['names']):
             res = boot_iv(r['theta_hat'][j], [b[j] if b else None for b in r[bm]], k.startswith('icc'))
             if res is None:
+                for t in ('basic', 'bcnorm', 'pct'):
+                    out.setdefault('%s_%s' % (bm, t), {})[k] = (r['theta_hat'][j], np.nan, np.nan)
                 continue
             iv, bc = res
             for t, (lo, hi) in iv.items():
@@ -87,21 +124,29 @@ def main(res=os.path.join(HERE, 'results'), gres=os.path.join(HERE, 'results_gpb
                          key=lambda m: (list(WALD).index(m) if m in WALD else 10, m))
         lines += ['## %s (%d datasets, n = %d%s)' % (cell, len(reps), r0['n'],
                   ', B = %d' % r0['B'] if r0.get('boot') or r0.get('cboot') else ''), '',
-                  '| quantity | target | method | n | est | cover | width |', '|---|---|---|---|---|---|---|']
+                  '| quantity | target | method | n | undef | est | cover | width |', '|---|---|---|---|---|---|---|---|']
         for k in r0['names']:
             t = tgt[k]
             for m in methods:
-                v = np.array([per[rep][m][k] for rep in per if k in per[rep].get(m, {})], float)
-                if not len(v):
+                # denominator: every dataset that ran this method (GPBoost: has a GPBoost result)
+                base = max((bm for bm in BOOT if m.startswith(bm + '_')), key=len, default=None)
+                if m in ('gpboost', 'linear'):
+                    pool = [rep for rep in per if gdata.get(cell, {}).get(rep)]
+                elif base:
+                    pool = [rep for rep in per if reps[rep].get(base)]
+                else:
+                    pool = [rep for rep in per if m in reps[rep]]
+                if not pool:
                     continue
+                v = np.array([per[rep].get(m, {}).get(k, (np.nan, np.nan, np.nan)) for rep in pool], float)
                 ok = np.isfinite(v[:, 1]) & np.isfinite(v[:, 2])
                 if not ok.any():
                     continue
-                c = np.mean((v[ok, 1] <= t) & (t <= v[ok, 2]))
-                mc = np.sqrt(c * (1 - c) / ok.sum())
-                lines.append('| %s | %.3f | %s | %d | %.3f | %.2f (%.2f) | %.3f |' % (
-                    k, t, m, ok.sum(), np.nanmean(v[:, 0]), c, mc, np.median(v[ok, 2] - v[ok, 1])))
-                key_rows.append((cell, k, m, c, ok.sum()))
+                c = np.mean(ok & (v[:, 1] <= t) & (t <= v[:, 2]))
+                mc = np.sqrt(c * (1 - c) / len(v))
+                lines.append('| %s | %.3f | %s | %d | %d | %.3f | %.2f (%.2f) | %.3f |' % (
+                    k, t, m, len(v), int((~ok).sum()), np.nanmean(v[:, 0]), c, mc, np.median(v[ok, 2] - v[ok, 1])))
+                key_rows.append((cell, k, m, c, len(v)))
         secs = [r.get('seconds', np.nan) for r in reps.values()]
         lines += ['', 'seconds per dataset: median %.0f' % np.nanmedian(secs), '']
     # compact overview: coverage by cell x method for each quantity type
