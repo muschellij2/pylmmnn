@@ -25,11 +25,12 @@ crossed GLMMs, and the real-data application (separate).
 
 Local smoke test (minutes): `python simulations/s11_precedents/run.py --part a --cells al_K25_n20_v20 --reps 1 --B 2 --Bf 5 --Bg 5`
 
-JHPCE, from a clone of main (`jhpce/s11.sbatch` lists shards, cost and time per part; about
+JHPCE, from its own clone, so it doesn't disturb running checkouts (`jhpce/s11.sbatch` lists shards, cost and time per part; about
 1,600 core-hours in all, most of it part a):
 
 ```bash
-cd ~/pylmmnn-main && git checkout main && git pull && mkdir -p logs
+git clone -q -b sim/s11-precedents https://github.com/muschellij2/pylmmnn.git ~/pylmmnn-s11   # or main once merged
+cd ~/pylmmnn-s11 && mkdir -p logs
 sbatch --array=0-199%250  simulations/s11_precedents/jhpce/s11.sbatch r 200
 sbatch --array=0-999%250  simulations/s11_precedents/jhpce/s11.sbatch a 1000
 sbatch --array=0-299%250  simulations/s11_precedents/jhpce/s11.sbatch b 300

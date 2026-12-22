@@ -1,6 +1,6 @@
 #!/bin/bash
 # S11, one part per submission: sbatch --array=0-<N-1>%250 s11.sbatch <part> <N>
-# Submit from a clone of main (this script puts its own repo first on PYTHONPATH).
+# Submit from its own clone, e.g. ~/pylmmnn-s11 (this script puts its own repo first on PYTHONPATH).
 # Resubmitting the same command resumes (finished datasets are skipped).
 #
 #   part  shards N  per shard            core-hours   --time
