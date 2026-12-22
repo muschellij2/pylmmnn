@@ -17,17 +17,23 @@ Also reports, per quantity, the mean actual bias g(theta_hat) - g(target) and th
 mean outer and inner bootstrap biases, mean(R*) and mean(R**): calibration can only
 help where mean(R**) - mean(R*) tracks mean(R*) - actual bias.
 
+Denominators: every dataset in the cell counts. A dataset whose interval for a method is
+undefined (estimate on the boundary, fewer than 20 valid outer draws, or fewer than 20 valid
+inner pairs for the calibrated methods) counts as a miss; the `undef` column reports how
+many. Datasets with no result file are listed against the expected reps (EXPECTED_REPS).
+
 Usage: analyze.py [results_dir] [s2_results_dir]   ->  <results_dir>/summary.md
 With s2_results_dir (simulations/s3_factorial/results), also checks that the outer
 draws reproduce S2's bootstrap draws.
 """
-import glob, json, os, sys
+import glob, json, os, sys, warnings
 import numpy as np
 from scipy.stats import norm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 Z = norm.ppf(0.975)
 METHODS = ('boot_basic', 'boot_bcnorm', 'fdb_basic', 'dbc_norm')
+EXPECTED_REPS = 100  # run.py --reps default used on JHPCE
 
 
 def g(x, icc):
@@ -75,6 +81,7 @@ def intervals(th_hat, outer, inner, icc):
 
 
 def main(res=os.path.join(HERE, 'results'), s2=None):
+    warnings.filterwarnings("ignore", category=RuntimeWarning)  # empty-slice means when all undefined
     data = {}
     for f in sorted(glob.glob(os.path.join(res, '*', '*.json'))):
         r = json.load(open(f))
@@ -89,10 +96,13 @@ def main(res=os.path.join(HERE, 'results'), s2=None):
         r0 = next(iter(reps.values()))
         tgt = r0['targets'] or r0['truth']
         n_inner = np.mean([sum(v is not None for v in r['boot2']) for r in reps.values()])
+        missing = sorted(set(range(EXPECTED_REPS)) - set(reps))
         lines += ['## %s (%d datasets, n = %d, B = %d; mean inner draws %.0f)' % (
-            cell, len(reps), r0['n'], r0['B'], n_inner), '',
-            '| quantity | target | actual bias | outer bias | inner bias | method | cover | width |',
-            '|---|---|---|---|---|---|---|---|']
+            cell, len(reps), r0['n'], r0['B'], n_inner), '']
+        if missing:
+            lines += ['**missing result files (%d):** %s' % (len(missing), missing), '']
+        lines += ['| quantity | target | actual bias | outer bias | inner bias | method | cover | undef | width |',
+            '|---|---|---|---|---|---|---|---|---|']
         for j, k in enumerate(r0['names']):
             icc, t = k.startswith('icc'), tgt[k]
             res_k = {m: [] for m in METHODS}
@@ -101,20 +111,25 @@ def main(res=os.path.join(HERE, 'results'), s2=None):
                 iv = intervals(r['theta_hat'][j], [v[j] if v else None for v in r['boot']],
                                [v[j] if v else None for v in r['boot2']], icc)
                 if iv is None:
+                    for m in METHODS:
+                        res_k[m].append((False, np.nan))
                     continue
                 ivs, b1, b2 = iv
                 ab.append(g(r['theta_hat'][j], icc) - g(t, icc)); b1s.append(b1); b2s.append(b2)
-                for m, (lo, hi) in ivs.items():
-                    res_k[m].append((lo <= t <= hi, hi - lo))
+                for m in METHODS:
+                    lo, hi = ivs.get(m, (np.nan, np.nan))
+                    ok = bool(np.isfinite(lo) and np.isfinite(hi))
+                    res_k[m].append((ok and lo <= t <= hi, hi - lo if ok else np.nan))
             first = True
             for m in METHODS:
                 v = res_k[m]
                 if not v:
                     continue
                 cov = np.mean([x[0] for x in v]); mc = np.sqrt(cov * (1 - cov) / len(v))
+                und = int(np.sum([np.isnan(x[1]) for x in v]))
                 bias = ('%+.3f | %+.3f | %+.3f' % (np.mean(ab), np.mean(b1s), np.nanmean(b2s))) if first else ' | | '
-                lines.append('| %s | %.3f | %s | %s | %.2f (%.2f) | %.3f |' % (
-                    k if first else '', t, bias, m, cov, mc, np.median([x[1] for x in v])))
+                lines.append('| %s | %.3f | %s | %s | %.2f (%.2f) | %d | %.3f |' % (
+                    k if first else '', t, bias, m, cov, mc, und, np.nanmedian([x[1] for x in v])))
                 first = False
                 over.append((cell, k, m, cov))
         secs = [r['seconds'] for r in reps.values()]
