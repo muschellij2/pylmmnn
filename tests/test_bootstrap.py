@@ -257,6 +257,15 @@ def test_normal_fallback_at_the_boundary():
     assert not r['boundary'] and r['normal_fb_lower'] == r['normal_lower']
 
 
+def test_lower_upper_are_the_recommended_interval():
+    rng = np.random.default_rng(3)
+    d = np.r_[np.zeros(40), np.exp(rng.normal(np.log(0.05), 0.5, 160))]
+    draws = pd.DataFrame({'g': d, 'h': np.exp(rng.normal(np.log(0.5), 0.3, 200))})
+    out = bootstrap_intervals(pd.Series({'g': 0.04, 'h': 0.5}), draws)
+    assert out['boundary'].tolist() == [True, False]
+    assert out['lower'].equals(out['normal_fb_lower']) and out['upper'].equals(out['normal_fb_upper'])
+
+
 def test_glmm_bound_counts_as_zero_and_icc_follows_its_variance():
     rng = np.random.default_rng(4)
     v = np.r_[np.full(50, 1e-6), np.exp(rng.normal(np.log(0.05), 0.5, 150))]
