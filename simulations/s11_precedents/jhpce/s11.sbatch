@@ -17,7 +17,7 @@
 #SBATCH --mem=16G
 #SBATCH --time=08:00:00
 #SBATCH --output=logs/s11_%x_%A_%a.out
-PART=${1:?part (r a b c d e g)}
+PART=${1:?part (r a b c d e g h)}
 N=${2:?number of shards}
 source simulations/s3_factorial/jhpce/common.sh
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"

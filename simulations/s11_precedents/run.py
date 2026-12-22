@@ -23,6 +23,9 @@
   e  training randomness: 10 network seeds (S2's first) per dataset, first 50 datasets.
   g  extra retraining-bootstrap cells: crossed and Poisson (S3's data), a large network
      without early stopping, and a mean with a step (S2's base-cell data).
+  h  conditional (see design.cells_h): negative binomial (S3's data) and probit (S3's
+     binomial design, probit link) with the retraining bootstrap; run only if part g's
+     bootstrap fixes Poisson s2b coverage.
 
 Every bootstrap refit stores its estimates and its Wald standard errors (for bootstrap-t).
 Results: <out>/<part>/<cell>/<rep>.json, resumable. Tasks are (rep, cell) interleaved and
@@ -42,6 +45,20 @@ sys.path.insert(0, design.S3)
 # run_lmmnn's own "import design" finds this package's design module (already loaded);
 # offset_wald only needs LOGISTIC_VARIANCE from it, which both define identically.
 from run_lmmnn import offset_wald  # noqa: E402
+
+
+def offset_wald_h(c, groups, y, f_off):
+    """offset_wald, plus the probit link (latent residual variance 1 for the ICC)."""
+    if c['family'] != 'binomial_probit':
+        return offset_wald(c, groups, y, f_off)
+    from lmmnn.calc_b_hat import glmm_refit_variances
+    from lmmnn.inference import glmm_variance_cov, variance_table, icc_table
+    g = np.asarray(groups)
+    Z, qs = [g], [int(g.max()) + 1]
+    b, _ = glmm_refit_variances(Z, qs, y, f_off, [1.0], family='binomial_probit')
+    cov, ok = glmm_variance_cov(Z, qs, y, f_off, b, family='binomial_probit')
+    rows = variance_table(['group0'], b, cov) + icc_table(['group0'], b, cov, design.PROBIT_VARIANCE)
+    return {r[0]: [float(v) for v in r[1:]] for r in rows}
 
 BIN = dict(family='binomial')
 ACTI_SIZES = (200, 1000, 5000)
@@ -321,18 +338,25 @@ def one_deg(part, cell, rep, a):
     _tf_quiet()
     import warnings
     from lmmnn import LMMNN
+    nm_f, tr_f, sim_fit = s3design.names, s3design.truth, s3design.simulate_from_fit
     if part == 'g':
         c = design.cells_g()[cell]
         kw = design.lmmnn_kwargs_g(c)
         X, y, groups, f = design.simulate_g(c, np.random.default_rng(10000 + rep))
         B = a.B or c['B']  # --B overrides the cell's value (smoke tests)
+    elif part == 'h':
+        c = design.cells_h()[cell]
+        kw = s3design.lmmnn_kwargs(c)
+        X, y, groups, f = design.simulate_h(c, np.random.default_rng(10000 + rep))  # negbin: S3's data
+        B = a.B or c['B']
+        nm_f, tr_f, sim_fit = design.names_h, design.truth_h, design.simulate_from_fit_h
     else:
         c = s3design.cells()[cell]
         kw = s3design.lmmnn_kwargs(c)
         X, y, groups, f = s3design.simulate(c, np.random.default_rng(10000 + rep))  # = S2's data
         B = a.B
-    nm = s3design.names(c)
-    tr, tg = s3design.truth(c)
+    nm = nm_f(c)
+    tr, tg = tr_f(c)
     t0 = time.time()
 
     def fit_one(Xa, ya, ga, seed):
@@ -352,14 +376,14 @@ def one_deg(part, cell, rep, a):
             rec['theta_hat'] = _est_se(m, nm)[0]
             rec['best_epoch'] = int(m.best_epoch_)
             f_hat = m._f(X).astype(np.float64)
-            if part == 'g':
-                rec['oracle'] = offset_wald(c, groups, y, f)
+            if part in ('g', 'h'):
+                rec['oracle'] = offset_wald_h(c, groups, y, f)
             est = dict(zip(nm, rec['theta_hat']))
             brng = np.random.default_rng(30000 + rep)  # S2 / S3's bootstrap seeds
             t1 = time.time()
             rec['B'] = B
             rec['boot'], rec['boot_se'] = _boot_loop(
-                B, lambda b: (X, s3design.simulate_from_fit(c, brng, f_hat, groups, est), groups,
+                B, lambda b: (X, sim_fit(c, brng, f_hat, groups, est), groups,
                               100000 + rep * 1000 + b), fit_one)
             rec['timing']['boot'] = time.time() - t1
     rec['seconds'] = time.time() - t0
@@ -370,8 +394,8 @@ def one_deg(part, cell, rep, a):
 CELLS = {'r': lambda: list(design.cells_r()), 'a': lambda: list(design.cells_a()),
          'b': lambda: list(design.CELLS_B), 'c': lambda: ['acti_%d' % n for n in ACTI_SIZES],
          'd': lambda: list(design.CELLS_D), 'e': lambda: list(design.CELLS_E),
-         'g': lambda: list(design.cells_g())}
-REPS = {'r': 200, 'a': 200, 'b': 200, 'c': 10, 'd': 25, 'e': 50, 'g': 200}
+         'g': lambda: list(design.cells_g()), 'h': lambda: list(design.cells_h())}
+REPS = {'r': 200, 'a': 200, 'b': 200, 'c': 10, 'd': 25, 'e': 50, 'g': 200, 'h': 200}
 
 
 def main():
