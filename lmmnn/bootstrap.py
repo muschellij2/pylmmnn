@@ -13,8 +13,12 @@ Two resampling schemes:
   replacement, with all their rows; a level drawn twice enters as two levels.
 
 Intervals are formed on the log scale (variances, theta) or logit scale (ICCs)
-and mapped back: basic, bias-corrected normal and percentile. No interval type
-is singled out yet; simulations comparing them are in progress.
+and mapped back: basic, bias-corrected normal and percentile. A fourth,
+``normal_fb``, is the normal interval with a fallback at the boundary: when the
+estimate is 0 or more than (1 - level)/2 of the draws are at the bound, the
+log/logit scale cannot hold the draws and it is the percentile interval of all
+draws, zeros included, on the natural scale. No interval type is singled out yet;
+simulations comparing them are in progress.
 
 The same refit engine gives a parametric-bootstrap likelihood-ratio test of a zero
 random-effect variance (``LMMNN.test_random_effect``). Refits can start from the
@@ -32,8 +36,12 @@ from lmmnn.calc_b_hat import GLMM_FAMILIES
 
 INTERVAL_COLUMNS = ['estimate', 'bias_corrected', 'n_boot',
                     'basic_lower', 'basic_upper', 'normal_lower', 'normal_upper',
-                    'percentile_lower', 'percentile_upper']
+                    'percentile_lower', 'percentile_upper', 'n_at_bound', 'boundary',
+                    'normal_fb_lower', 'normal_fb_upper']
 MIN_DRAWS = 5
+# the refits' lower bound on a variance (min_sig2): the Gaussian refit reports a
+# variance there as 0, the GLMM refit as the bound itself; both count as at the bound
+VAR_BOUND = 1e-6 * (1 + 1e-3)
 
 
 def _g(x, icc):
@@ -61,15 +69,44 @@ def bootstrap_intervals(estimate, draws, level=0.95):
       basic = [2t - q_hi, 2t - q_lo], normal = t - bias -+ z sd, percentile = [q_lo, q_hi],
     each mapped back by g^-1; ``bias_corrected`` = g^-1(t - bias). A row has NaN
     intervals when the estimate is outside the domain or fewer than 5 draws remain.
+
+    ``n_at_bound`` counts finite draws at the lower bound: 0, or the refits' bound
+    on a variance (1e-6, at which the GLMM refit stops); an ICC is at the bound when
+    its factor's variance is. Such draws, and an estimate there, are treated as 0:
+    dropped from the three intervals above, kept as 0 in ``normal_fb``. ``boundary`` is True
+    when the estimate is 0 or n_at_bound exceeds (1 - level)/2 of the finite draws;
+    then ``normal_fb`` is the natural-scale percentile interval of all finite draws,
+    those at the bound included (its lower limit may be 0), and otherwise it equals
+    ``normal``. It is defined when at least 5 finite draws exist, so it also covers
+    an estimate of 0, which the other three cannot.
     """
     alpha = (1 - level) / 2
     z = norm.ppf(1 - alpha)
     rows = []
     for name, est in estimate.items():
         icc = str(name).startswith('icc:')
-        d = draws[name].to_numpy(np.float64) if name in draws else np.array([])
-        d = d[np.isfinite(d) & (d > 0) & ((d < 1) if icc else True)]
-        row = dict(estimate=float(est), n_boot=int(d.size))
+        d_all = draws[name].to_numpy(np.float64) if name in draws else np.array([])
+        # at the bound: the variance itself, or for an ICC its factor's variance
+        vname = str(name)[4:] if icc else name
+        if vname in draws:
+            v = draws[vname].to_numpy(np.float64)
+            at0 = np.isfinite(v) & (v <= VAR_BOUND)
+            est_at0 = vname in estimate and np.isfinite(estimate[vname]) and estimate[vname] <= VAR_BOUND
+        else:
+            at0 = np.isfinite(d_all) & (d_all <= 0)
+            est_at0 = bool(np.isfinite(est) and est <= 0)
+        fin = np.isfinite(d_all)
+        d_all = np.where(at0, 0.0, d_all)[fin]
+        at0 = at0[fin]
+        d = d_all[~at0 & (d_all > 0) & ((d_all < 1) if icc else True)]
+        n0 = int(at0.sum())
+        est_reported = float(est)
+        if est_at0:
+            est = 0.0
+        boundary = bool(np.isfinite(est) and (est <= 0 or (d_all.size and n0 > alpha * d_all.size)))
+        row = dict(estimate=est_reported, n_boot=int(d.size), n_at_bound=n0, boundary=boundary)
+        if boundary and d_all.size >= MIN_DRAWS:
+            row['normal_fb_lower'], row['normal_fb_upper'] = (float(v) for v in np.quantile(d_all, [alpha, 1 - alpha]))
         ok = np.isfinite(est) and est > 0 and (est < 1 if icc else True) and d.size >= MIN_DRAWS
         if not ok:
             rows.append(row)
@@ -82,9 +119,13 @@ def bootstrap_intervals(estimate, draws, level=0.95):
                              ('normal', (t - bias - z * sd, t - bias + z * sd)),
                              ('percentile', (lo, hi))):
             row[kind + '_lower'], row[kind + '_upper'] = float(_ginv(a, icc)), float(_ginv(b, icc))
+        if not boundary:
+            row['normal_fb_lower'], row['normal_fb_upper'] = row['normal_lower'], row['normal_upper']
         rows.append(row)
     out = pd.DataFrame(rows, index=estimate.index).reindex(columns=INTERVAL_COLUMNS)
     out['n_boot'] = out['n_boot'].astype(int)
+    out['n_at_bound'] = out['n_at_bound'].astype(int)
+    out['boundary'] = out['boundary'].astype(bool)
     out.index.name = None
     return out
 

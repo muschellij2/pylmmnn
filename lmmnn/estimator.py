@@ -665,10 +665,15 @@ class LMMNN(BaseEstimator):
         the bootstrap bias-corrected estimate, ``n_boot`` (draws used) and three
         intervals, all formed on the log scale (variances, theta) or logit scale
         (ICCs) and mapped back: basic (``basic_lower``/``basic_upper``),
-        bias-corrected normal (``normal_*``) and percentile (``percentile_*``). No
-        type is recommended yet: simulations comparing them are in progress. Draws
-        at a variance's bound (0) are dropped, so ``n_boot`` can be below B; a
-        row with fewer than 5 usable draws has no intervals.
+        bias-corrected normal (``normal_*``) and percentile (``percentile_*``). Draws
+        at a variance's bound (0) are dropped from these, so ``n_boot`` can be below
+        B; a row with fewer than 5 usable draws has no intervals. ``n_at_bound``
+        counts the draws at the bound; ``boundary`` flags an estimate of 0 or more
+        than (1 - level)/2 of the draws at the bound, and ``normal_fb_*`` is the
+        normal interval with a boundary fallback: on the boundary, the percentile
+        interval of all draws, zeros included, on the natural scale (lower limit
+        possibly 0); otherwise the normal interval. No type is recommended yet:
+        simulations comparing them are in progress.
 
         Sets ``bootstrap_draws_`` (DataFrame, one row per fit, NaN for a failed
         fit) and ``bootstrap_info_`` (kind, B, level, random_state, warm_start,
