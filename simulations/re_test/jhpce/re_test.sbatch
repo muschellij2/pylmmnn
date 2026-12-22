@@ -8,8 +8,8 @@
 #SBATCH --partition=shared
 #SBATCH --array=0-1999%250
 #SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
-#SBATCH --time=02:00:00
+#SBATCH --mem=16G
+#SBATCH --time=06:00:00
 #SBATCH --output=logs/retest_%A_%a.out
 source simulations/s3_factorial/jhpce/common.sh
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
