@@ -279,3 +279,43 @@ def test_glmm_bound_counts_as_zero_and_icc_follows_its_variance():
         assert np.isnan(r['normal_lower'])  # estimate at the bound: log/logit intervals undefined
         assert r['normal_fb_lower'] == 0.0
     assert out.loc['g', 'normal_fb_upper'] == pytest.approx(np.quantile(np.where(v <= 1.001e-6, 0, v), 0.975))
+
+
+# ------------------------------------------------- cross-fitted residual variance
+def test_crossfit_folds_cover_every_level():
+    from lmmnn.bootstrap import crossfit_folds
+    codes = (np.arange(200) % 20)[:, None]
+    folds = crossfit_folds(codes, 5, np.random.default_rng(0))
+    for lev in range(20):
+        assert sorted(np.unique(folds[codes[:, 0] == lev])) == list(range(5))
+
+
+def test_residual_variance_crossfit_matches_its_definition():
+    X, y, G = _data()
+    m = LMMNN(**KW).fit(X, y, groups=G)
+    out = m.residual_variance_crossfit(X, y, G, K=3, B=6, random_state=2)
+    info, d = m.crossfit_info_, m.crossfit_draws_
+    assert info['n_failed'] == 0 and len(d) == 6 and np.isfinite(d.to_numpy()).all()
+    assert np.isclose(out['K_hat'], d['K_hat'].mean())
+    assert np.isclose(out['estimate'], out['crossfit'] - out['K_hat'])
+    assert np.isclose(out['std_error'], d['residual'].std(ddof=1))
+    h = norm.ppf(0.975) * out['std_error'] / out['estimate']
+    assert np.allclose([out['lower'], out['upper']], out['estimate'] * np.exp([-h, h]))
+    assert out['crossfit'] > 0 and out['K_hat'] > 0
+    # each row's f_oof comes from the fit without its fold
+    assert info['f_oof'].shape == y.shape and set(np.unique(info['folds'])) == {0, 1, 2}
+
+
+def test_residual_variance_crossfit_reproducible_and_checks():
+    X, y, G = _data(n=120, q=12)
+    m = LMMNN(**KW).fit(X, y, groups=G)
+    a = m.residual_variance_crossfit(X, y, G, K=2, B=2, random_state=5)
+    b = m.residual_variance_crossfit(X, y, G, K=2, B=2, random_state=5, n_jobs=2)
+    pd.testing.assert_series_equal(a, b)
+    assert a['n_boot'] == 2 and np.isnan(a['lower'])  # fewer than 5 draws: no interval
+    with pytest.raises(ValueError, match='K must'):
+        m.residual_variance_crossfit(X, y, G, K=1, B=2)
+    Xb, yb, Gb = _data('binomial')
+    mb = LMMNN(mode='glmm', family='binomial', **KW).fit(Xb, yb, groups=Gb)
+    with pytest.raises(ValueError, match="intercepts"):
+        mb.residual_variance_crossfit(Xb, yb, Gb, B=2)

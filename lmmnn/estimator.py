@@ -652,7 +652,8 @@ class LMMNN(BaseEstimator):
             usually ends training after a few epochs. Faster, but a refit that
             starts at the fitted optimum may vary less than one trained from
             scratch, so its intervals may be narrower: not yet checked by
-            simulation. Default False (train from scratch).
+            simulation for intervals. For ``test_random_effect()`` it is known
+            to hurt (see there). Default False (train from scratch).
         n_jobs : int
             Worker processes for the refits (-1: all cores). Each refit's seeds
             depend only on its index, so the result does not depend on n_jobs.
@@ -708,7 +709,11 @@ class LMMNN(BaseEstimator):
 
         X, y, groups : the training data (all training levels). factor : name of the
             grouping factor to test (default: the first). B, random_state,
-            warm_start, n_jobs : as in ``bootstrap_variances()``.
+            warm_start, n_jobs : as in ``bootstrap_variances()``. Keep
+            ``warm_start=False`` here: warm-started null refits vary less than the
+            fit to the data, and in simulation (Gaussian, 30 groups, level 0.05)
+            the warm-started test rejected a true null 10% of the time against 6%
+            for refits from scratch.
 
         Available in 'intercepts' and 'glmm' modes with ``refit_variances=True``.
         Returns a Series: statistic, p_value = (1 + #{T* >= T}) / (n_boot + 1),
@@ -718,6 +723,52 @@ class LMMNN(BaseEstimator):
         from lmmnn.bootstrap import run_re_test
         return run_re_test(self, X, y, groups, factor=factor, B=B, random_state=random_state,
                            warm_start=warm_start, n_jobs=n_jobs)
+
+    def residual_variance_crossfit(self, X, y, groups, K=5, B=30, level=0.95, random_state=None,
+                                   n_jobs=1):
+        """Residual variance from a cross-fitted network, bias-corrected, with an
+        interval: an alternative to the residual-variance row of
+        ``bootstrap_variances()``, which can undercover badly.
+
+        The in-sample residual variance is too small when the network fits part of
+        the noise; a cross-fitted one (each row's f_hat from a network trained
+        without it) is too large, by the variance the out-of-fold network adds.
+        This estimates that excess and removes it (Mendez & Lohr 2011):
+
+        1. Split the rows into K folds within each level of the first grouping
+           factor; train K networks (this estimator's settings), each without one
+           fold, giving out-of-fold f_oof. Refit the variances by full-data
+           Gaussian ML with f_oof as offset: ``crossfit`` (s2e_cf) and s2b_cf.
+        2. For b = 1..B, simulate y* = f_oof + Z b* + e* from (s2b_cf, s2e_cf),
+           cross-fit again with the same folds, and record K_b = mean((f_oof -
+           f_oof*)^2) and the cross-fit residual variance s2e*_b.
+        3. ``estimate`` = s2e_cf - mean(K_b) (``K_hat``); the interval is
+           log-normal, estimate * exp(+/- z * SD(s2e*) / estimate), with
+           ``std_error`` = SD(s2e*).
+
+        Cost: K (B + 1) network fits. Gaussian 'intercepts' mode with
+        ``refit_variances=True``. In simulation (one grouping factor, K = 5,
+        B = 30, 200 datasets per design, level 0.95) the interval covered 0.94
+        and 0.95 in two designs with 4 rows per group where the
+        ``bootstrap_variances()`` interval for s2e covered 0.75 and 0.76. With a
+        misspecified network (the mean outside what it can represent) it covered
+        0.80 of the attainable residual variance, below the bootstrap's 0.92: the
+        estimate is biased down there. Not evaluated with crossed factors or when
+        the network overfits. ``estimate`` can be negative (no interval then).
+
+        X, y, groups : the training data (all training levels). K : folds. B :
+        bootstrap replicates. level, random_state, n_jobs : as in
+        ``bootstrap_variances()``. Seeds depend only on random_state, not n_jobs.
+
+        Returns a Series: estimate, lower, upper, std_error, crossfit, K_hat,
+        n_boot (positive bootstrap s2e* used for the SD), B, K. Sets
+        ``crossfit_draws_`` (K_b and s2e*_b per replicate, NaN when a fit failed)
+        and ``crossfit_info_`` (folds, f_oof, the cross-fit s2b, n_failed,
+        n_warned).
+        """
+        from lmmnn.bootstrap import run_crossfit
+        return run_crossfit(self, X, y, groups, K=K, B=B, level=level, random_state=random_state,
+                            n_jobs=n_jobs)
 
     def _record_convergence(self, info):
         """Collect solver status into ``converged_`` (and ``solver_info_``); warn on failure."""
