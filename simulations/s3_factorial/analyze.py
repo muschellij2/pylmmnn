@@ -9,7 +9,10 @@ back. Also two boundary fallbacks for bcnorm, from the package's bootstrap_inter
 bcnorm_fb (package ``normal_fb``: natural-scale percentile of all draws, zeros kept,
 when the estimate is at the bound or > 2.5% of draws are; else normal) and bcnorm_fb0
 (the same fallback only when the estimate itself is at the bound). Target: the
-attainable value where one is defined (actigraphy), else the generating value.
+generating value, except that learned-f methods in the actigraphy cells are scored against
+the attainable (pseudo-true) value, the KL projection given f*(x) = E[y | X = x]
+(icc_bootstrap/pseudo_true.py). The oracle knows the true mean, so its target is
+always the generating value.
 
 Every dataset counts: an undefined interval (estimate at the bound, too few draws, a
 failed fit) or one with an infinite or NaN limit is a miss, reported in ``undef``.
@@ -126,8 +129,8 @@ def main(res=os.path.join(HERE, 'results'), gres=os.path.join(HERE, 'results_gpb
                   ', B = %d' % r0['B'] if r0.get('boot') or r0.get('cboot') else ''), '',
                   '| quantity | target | method | n | undef | est | cover | width |', '|---|---|---|---|---|---|---|---|']
         for k in r0['names']:
-            t = tgt[k]
             for m in methods:
+                t = r0['truth'][k] if m == 'oracle' else tgt[k]
                 # denominator: every dataset that ran this method (GPBoost: has a GPBoost result)
                 base = max((bm for bm in BOOT if m.startswith(bm + '_')), key=len, default=None)
                 if m in ('gpboost', 'linear'):
