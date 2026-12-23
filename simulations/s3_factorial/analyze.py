@@ -26,6 +26,19 @@ from scipy.stats import norm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 Z = norm.ppf(0.975)
+# Actigraphy pseudo-true targets from numerical integration (icc_bootstrap/pseudo_true.py,
+# 10,000 subjects); the stored targets are 1.03 / 0.252 / 0.196. --exact-targets rescores
+# against these instead (a sensitivity check; changes coverage by at most 0.02).
+EXACT_ACTI = {'residual': 1.029, 'group0': 0.250, 'icc:group0': 0.195}
+EXACT = '--exact-targets' in sys.argv
+if EXACT:
+    sys.argv.remove('--exact-targets')
+
+
+def stored_targets(r0):
+    if EXACT and r0.get('targets'):
+        return dict(EXACT_ACTI)
+    return r0.get('targets')
 WALD = ('oracle', 'wald', 'split', 'crossfit', 'gpboost', 'linear')
 BOOT = ('boot', 'cboot', 'pkgboot', 'pkgboot_warm')  # pkg*: LMMNN.bootstrap_variances (package_check.py)
 
@@ -121,7 +134,7 @@ def main(res=os.path.join(HERE, 'results'), gres=os.path.join(HERE, 'results_gpb
     for cell in sorted(data):
         reps = data[cell]
         r0 = next(iter(reps.values()))
-        tgt = r0['targets'] or r0['truth']
+        tgt = stored_targets(r0) or r0['truth']
         per = {rep: intervals(r, gdata.get(cell, {}).get(rep)) for rep, r in reps.items()}
         methods = sorted({m for v in per.values() for m in v},
                          key=lambda m: (list(WALD).index(m) if m in WALD else 10, m))
