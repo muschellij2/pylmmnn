@@ -29,6 +29,14 @@ The same refit engine gives a parametric-bootstrap likelihood-ratio test of a ze
 random-effect variance (``LMMNN.test_random_effect``). Refits can start from the
 fitted weights (``warm_start``) and run in worker processes (``n_jobs``); each
 refit's seeds depend only on its index, so results do not depend on ``n_jobs``.
+Warm-started refits vary less than refits from scratch: in simulation the test's
+size at 0.05 rose to 0.10 with 30 groups, so do not warm-start the test.
+
+For the residual variance, whose retraining-bootstrap interval can undercover badly,
+``LMMNN.residual_variance_crossfit`` gives a separate estimate: the K-fold
+cross-fitted s2e minus a parametric-bootstrap estimate of the extra variance that
+the out-of-fold network adds (Mendez & Lohr 2011), with a log-normal interval
+whose SD is that of the bootstrap cross-fit estimates.
 """
 import os
 import warnings
@@ -234,6 +242,8 @@ def _refit(task):
             if c['out'] == 'variances':
                 s = m.variance_summary()['estimate']
                 val = s.reindex(c['names']).to_numpy(np.float64)
+            elif c['out'] == 'predict':  # f_hat on every row (cross-fitting keeps the held-out ones)
+                val = m._f(c['X']).astype(np.float64)
             else:
                 codes = m._encode_groups(gb, X.shape[0], fit=False)
                 z = [codes[:, k] for k in range(codes.shape[1])]
@@ -381,3 +391,97 @@ def run_re_test(est, X, y, groups, factor=None, B=200, random_state=None, warm_s
     _warn_failed(n_failed, B, 'test')
     return pd.Series(dict(statistic=stat, p_value=float(p_boot), p_value_chibar=float(p_chibar),
                           n_boot=int(d.size), B=B), name=factor)
+
+
+# ------------------------------------------------- cross-fitted residual variance
+def crossfit_folds(codes, K, rng):
+    """Fold labels 0..K-1, assigned within each level of the first grouping factor
+    (a random permutation of the level's rows plus a random offset, mod K), so every
+    level with at least K rows has rows in every fold."""
+    folds = np.empty(codes.shape[0], int)
+    for lev in np.unique(codes[:, 0]):
+        idx = np.flatnonzero(codes[:, 0] == lev)
+        folds[idx] = (rng.permutation(idx.size) + rng.integers(K)) % K
+    return folds
+
+
+def _crossfit_tasks(b, yb, folds, K, seeds, codes, names):
+    tasks = []
+    for k in range(K):
+        tr = np.flatnonzero(folds != k)
+        tasks.append((b * K + k, int(seeds[k]), tr, yb[tr], pd.DataFrame(codes[tr], columns=names)))
+    return tasks
+
+
+def _assemble(res, folds, K, first):
+    """Out-of-fold predictions from the K fits whose task ids start at ``first``;
+    None if any of them failed."""
+    out = np.empty(folds.size)
+    by_id = {r[0]: r for r in res}
+    for k in range(K):
+        _, val, ok, _ = by_id[first + k]
+        if not ok:
+            return None
+        out[folds == k] = val[folds == k]
+    return out
+
+
+def run_crossfit(est, X, y, groups, K=5, B=30, level=0.95, random_state=None, n_jobs=1):
+    """See ``LMMNN.residual_variance_crossfit``."""
+    from lmmnn.calc_b_hat import lmm_refit_variances
+    if est.mode != 'intercepts':
+        raise ValueError("residual_variance_crossfit() needs mode='intercepts' (Gaussian)")
+    B, Xa, y, codes = _check_inputs(est, X, y, groups, B, 'residual_variance_crossfit()')
+    K = int(K)
+    if K < 2:
+        raise ValueError("K must be at least 2")
+    qs = [len(c) for c in est.categories_]
+    z = [codes[:, j] for j in range(codes.shape[1])]
+    s2b_fit = [est.sigma2_b_[k] for k in est.group_names_]
+    root, *children = np.random.SeedSequence(random_state).spawn(B + 1)
+    rng0 = np.random.default_rng(root)
+    folds = crossfit_folds(codes, K, rng0)
+    ctx = _context(est, Xa, codes, 'predict', False)
+
+    def refit_s2(yb, f):
+        s2e, s2b, _ = lmm_refit_variances(z, qs, yb, f, est.sigma2_e_, s2b_fit)
+        return s2e, s2b
+
+    res = _run_refits(ctx, _crossfit_tasks(0, y, folds, K, rng0.integers(2 ** 31 - 1, size=K),
+                                           codes, est.group_names_), n_jobs)
+    f_oof = _assemble(res, folds, K, 0)
+    if f_oof is None:
+        raise RuntimeError("a cross-fitting fit on the data failed")
+    s2e_cf, s2b_cf = refit_s2(y, f_oof)
+    tasks, ys = [], {}
+    for b, child in enumerate(children, start=1):
+        rng = np.random.default_rng(child)
+        ys[b] = _simulate('intercepts', 'gaussian', f_oof, codes, qs, s2b_cf, s2e_cf, None, rng)
+        tasks += _crossfit_tasks(b, ys[b], folds, K, rng.integers(2 ** 31 - 1, size=K), codes,
+                                 est.group_names_)
+    res = _run_refits(ctx, tasks, n_jobs)
+    k_b, s2e_b = np.full(B, np.nan), np.full(B, np.nan)
+    for b in range(1, B + 1):
+        fb = _assemble(res, folds, K, b * K)
+        if fb is None:
+            continue
+        k_b[b - 1] = np.mean((f_oof - fb) ** 2)
+        s2e_b[b - 1] = refit_s2(ys[b], fb)[0]
+    ok = np.isfinite(k_b)
+    n_failed = int(B - ok.sum())
+    k_hat = float(np.mean(k_b[ok])) if ok.any() else np.nan
+    estimate = s2e_cf - k_hat
+    d = s2e_b[ok & (s2e_b > 0)]
+    sd = float(np.std(d, ddof=1)) if d.size >= MIN_DRAWS else np.nan
+    lower = upper = np.nan
+    if np.isfinite(sd) and estimate > 0:
+        h = norm.ppf(0.5 + level / 2) * sd / estimate
+        lower, upper = estimate * np.exp(-h), estimate * np.exp(h)
+    est.crossfit_draws_ = pd.DataFrame({'K_hat': k_b, 'residual': s2e_b})
+    est.crossfit_info_ = dict(K=K, B=B, level=level, random_state=random_state, folds=folds,
+                              f_oof=f_oof, crossfit_sigma2_b=np.asarray(s2b_cf), n_failed=n_failed,
+                              n_warned=sum(r[3] for r in res))
+    _warn_failed(n_failed, B, 'cross-fit bootstrap')
+    return pd.Series(dict(estimate=estimate, lower=lower, upper=upper, std_error=sd,
+                          crossfit=s2e_cf, K_hat=k_hat, n_boot=int(d.size), B=B, K=K),
+                     name='residual')
