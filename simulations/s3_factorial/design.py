@@ -88,7 +88,7 @@ def names(c):
 
 def truth(c):
     """Generating values for names(c); for actigraphy also the attainable targets
-    (simulations/icc_bootstrap/REVIEW_NOTES.md)."""
+    (simulations/icc_bootstrap/pseudo_true.py)."""
     if c.get('kind') == 'acti':
         return dict(residual=1.0, group0=0.25, **{'icc:group0': 0.2}), \
             dict(residual=1.03, group0=0.252, **{'icc:group0': 0.196})

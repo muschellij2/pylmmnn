@@ -4,7 +4,7 @@ For each dataset: fit LMMNN (defaults: restore_best_weights, within-group valida
 full-data refit) and take variance_summary() (Wald, f treated as known). On the same
 data, the oracle uses the TRUE f as the offset (lmer-equivalent refit + Wald), which is
 the "f known" reference. Coverage of the generating values (and, for the actigraphy
-design, also of the attainable targets from REVIEW_NOTES.md).
+design, also of the attainable targets from icc_bootstrap/pseudo_true.py).
 
 Cells (Gaussian unless stated; q = 100 groups; f(X) = 1.5 sin(pi x0) + x1^2 + x2 x3 - 0.5 x4):
   m in {4, 10} rows per group, s2b in {0.25, 1.0}, balanced / unbalanced sizes  (8 cells)
@@ -77,7 +77,7 @@ def one(args):
         from simlib import simulate as sim_acti
         X, y, g, f = sim_acti(200, 10, 0.25, 1.0, 'nonlinear', rng)
         truth = {'residual': 1.0, 'group0': 0.25, 'icc:group0': 0.2}
-        targets = {'residual': 1.03, 'group0': 0.252, 'icc:group0': 0.196}  # attainable, REVIEW_NOTES.md
+        targets = {'residual': 1.03, 'group0': 0.252, 'icc:group0': 0.196}  # attainable, icc_bootstrap/pseudo_true.py
         fam = 'gaussian'
     else:
         X, y, g, f = simulate(c, rng)
