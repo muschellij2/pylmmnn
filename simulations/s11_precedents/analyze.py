@@ -17,6 +17,19 @@ from scipy.stats import norm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 Z = norm.ppf(0.975)
+# Actigraphy pseudo-true targets from numerical integration (icc_bootstrap/pseudo_true.py,
+# 10,000 subjects); the stored targets are 1.03 / 0.252 / 0.196. --exact-targets rescores
+# against these instead (a sensitivity check; changes coverage by at most 0.02).
+EXACT_ACTI = {'residual': 1.029, 'group0': 0.250, 'icc:group0': 0.195}
+EXACT = '--exact-targets' in sys.argv
+if EXACT:
+    sys.argv.remove('--exact-targets')
+
+
+def stored_targets(r0):
+    if EXACT and r0.get('targets'):
+        return dict(EXACT_ACTI)
+    return r0.get('targets')
 PI2_3 = np.pi ** 2 / 3
 
 
@@ -223,7 +236,7 @@ def part_b(lines, res, s2):
     for cell in sorted(data):
         reps = data[cell]
         r0 = next(iter(reps.values()))
-        tr, att = r0['truth']['residual'], (r0['targets'] or {}).get('residual')
+        tr, att = r0['truth']['residual'], (stored_targets(r0) or {}).get('residual')
         rows, dfn = {}, []
         for rep, r in reps.items():
             cf = r['crossfit']['residual']
@@ -401,7 +414,7 @@ def part_g(lines, res, part='g'):
                     meth.setdefault('boot_' + t, {}).setdefault(k, []).append(v)
         lines += ['### %s (%d datasets, n = %d, B = %d, median %.0f s per dataset)' % (
             cell, len(reps), r0['n'], r0['B'], np.median([r['seconds'] for r in reps.values()])), '']
-        table(lines, meth, r0['names'], r0['truth'], r0.get('targets'))
+        table(lines, meth, r0['names'], r0['truth'], stored_targets(r0))
 
 
 def main(res=os.path.join(HERE, 'results'), s2=None):
