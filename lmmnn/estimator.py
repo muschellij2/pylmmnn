@@ -753,8 +753,12 @@ class LMMNN(BaseEstimator):
         ``bootstrap_variances()`` interval for s2e covered 0.75 and 0.76. With a
         misspecified network (the mean outside what it can represent) it covered
         0.80 of the attainable residual variance, below the bootstrap's 0.92: the
-        estimate is biased down there. Not evaluated with crossed factors or when
-        the network overfits. ``estimate`` can be negative (no interval then).
+        estimate is biased down there. In a plasmode of an accelerometry study
+        (2,000 participants, about 6 rows each, smooth mean learned well) it
+        covered 0.00 where the bootstrap covered 0.94: K_hat was about twice the
+        cross-fit estimate's upward bias, so the estimate fell below the truth in
+        every dataset. Check it against ``bootstrap_variances()`` before relying
+        on it. Not evaluated with crossed factors or when the network overfits. ``estimate`` can be negative (no interval then).
 
         X, y, groups : the training data (all training levels). K : folds. B :
         bootstrap replicates. level, random_state, n_jobs : as in
